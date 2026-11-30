@@ -127,7 +127,14 @@ int zxsec_rl_init(struct zxsec_rl **out)
     if (rl->max_batch > ZXREC_MAX_BATCH)
         rl->max_batch = ZXREC_MAX_BATCH;
     rl->nslots   = rl->arena_size / rl->slot_size;
-    rl->max_data = rl->slot_size - ZXREC_AAD_OFF - ZXREC_TAG_LEN;
+    /* 单 op payload 同时受槽位布局和驱动 max_op_len 限制；按槽位算出的
+     * 65392 超过驱动上限 65280，必须 clamp，否则大包会被驱动拒绝。 */
+    {
+        size_t slot_max = (size_t)rl->slot_size - ZXREC_AAD_OFF - ZXREC_TAG_LEN;
+        size_t hw_max = info.max_op_len ? (size_t)info.max_op_len : 65280u;
+
+        rl->max_data = slot_max < hw_max ? slot_max : hw_max;
+    }
 
     /* ARENA_OPS 布局：数据槽占前 max_batch*slot_size 字节，ops 数组贴
      * arena 尾部，两者不能重叠。例：2MiB arena / 64KiB slot / batch 16

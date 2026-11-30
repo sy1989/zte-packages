@@ -54,7 +54,7 @@ extern int oc_zxsec_gnutls_get_seq(void *session, uint64_t *read_seq,
 #endif
 	;
 
-#define RX_DGRAM 6             /* 每次 recvmmsg 收的数据报数 */
+#define RX_DGRAM 16            /* 每次 recvmmsg 收的数据报数（= 批量上限）*/
 #define RX_RECS  ZXREC_MAX_BATCH /* 展开后单批记录上限（= 硬件 max_batch） */
 #define RX_BUF   1700          /* > MTU；DTLS 数据报上限 */
 
@@ -129,8 +129,13 @@ struct zxsec_glue {
 
 	/* RX 批量缓存 */
 	uint8_t *rxbuf[RX_DGRAM];          /* recvmmsg 接收缓冲（每个数据报一块） */
+	uint8_t *tx_outbuf;                /* DTLS 批量封包输出（27KB，避免栈分配） */
 	struct iovec rxiov[RX_DGRAM];
 	struct mmsghdr rxmsg[RX_DGRAM];
+	/* 数据报级 pending：一批展开超过 RX_RECS 时，把没解完的数据报
+	 * 留到下一轮，避免 recvmmsg 已收走的数据报被静默丢弃。 */
+	int dgram_n, dgram_off;
+	size_t dgram_inner_off;            /* 当前数据报内已消费的字节 */
 	struct iovec reciov[RX_RECS];      /* 记录级视图：指向数据报内部 */
 	struct iovec plain[RX_RECS];       /* 解密输出 */
 	int plain_len[RX_RECS];
@@ -347,6 +352,8 @@ void zxsec_glue_dtls_init(struct openconnect_info *vpninfo)
 		for (int i = 0; i < RX_DGRAM; i++)
 			g_zx.rxbuf[i] = malloc(RX_BUF);
 	}
+	if (!g_zx.tx_outbuf)
+		g_zx.tx_outbuf = malloc(RX_RECS * RX_BUF);
 	memset(g_zx.rxmsg, 0, sizeof(g_zx.rxmsg));
 	for (int i = 0; i < RX_DGRAM; i++) {
 		g_zx.rxiov[i].iov_base = g_zx.rxbuf[i];
@@ -355,6 +362,8 @@ void zxsec_glue_dtls_init(struct openconnect_info *vpninfo)
 		g_zx.rxmsg[i].msg_hdr.msg_iovlen = 1;
 	}
 	g_zx.cached = 0;
+	g_zx.dgram_n = g_zx.dgram_off = 0;
+	g_zx.dgram_inner_off = 0;
 	g_zx.enabled = 0;		/* 等 gate 检查 */
 	g_zx.dtls_key[0] = g_zx.dtls_key[1] = 0; /* 等库钩子送 key */
 }
@@ -434,6 +443,8 @@ void zxsec_glue_dtls_disable(void)
 {
 	g_zx.enabled = 0;
 	g_zx.cached = 0;
+	g_zx.dgram_n = g_zx.dgram_off = 0;
+	g_zx.dgram_inner_off = 0;
 	/* 重连会重新握手、keyhook 重新装 key；先清掉旧epoch的就绪标志，
 	 * 避免 stock 库场景下残留的 1 让 gate 误判。 */
 	g_zx.dtls_key[0] = g_zx.dtls_key[1] = 0;
@@ -446,14 +457,16 @@ void zxsec_glue_dtls_disable(void)
  * 数据报里含 2 条应用数据记录）。这里按记录头逐条切开，只保留应用数据
  * （0x17）—— 握手/CCS/alert 不经过批量层。返回可解密记录数。
  */
-static int flatten_dtls(struct zxsec_glue *g, int ndgram)
+/* 从 g->dgram_off / dgram_inner_off 继续展开数据报里的应用数据记录。
+ * 满 RX_RECS 条时停下并记录位置，剩余部分留到下一轮（不丢数据报）。 */
+static int flatten_dtls(struct zxsec_glue *g)
 {
 	int out = 0;
 
-	for (int i = 0; i < ndgram && out < RX_RECS; i++) {
+	for (int i = g->dgram_off; i < g->dgram_n && out < RX_RECS; i++) {
 		uint8_t *p = g->rxbuf[i];
 		size_t len = g->rxmsg[i].msg_len;
-		size_t off = 0;
+		size_t off = (i == g->dgram_off) ? g->dgram_inner_off : 0;
 
 		while (off + ZXREC_DTLS_HDR_LEN <= len) {
 			const uint8_t *h = p + off;
@@ -462,15 +475,24 @@ static int flatten_dtls(struct zxsec_glue *g, int ndgram)
 			if (off + ZXREC_DTLS_HDR_LEN + rlen > len)
 				break;		/* 截断的记录，整报丢弃剩余部分 */
 			if (h[0] == 0x17 /* application_data */
+			    && rlen >= ZXREC_EXPLICIT_IV_LEN + ZXREC_TAG_LEN
+			    && out >= RX_RECS) {
+				/* 批已满：记住下一条记录的位置，本轮到此为止 */
+				g->dgram_off = i;
+				g->dgram_inner_off = off;
+				return out;
+			}
+			if (h[0] == 0x17
 			    && rlen >= ZXREC_EXPLICIT_IV_LEN + ZXREC_TAG_LEN) {
-				if (out >= RX_RECS)
-					break;
 				g->reciov[out].iov_base = (void *)h;
 				g->reciov[out].iov_len  = ZXREC_DTLS_HDR_LEN + rlen;
 				out++;
 			}
 			off += ZXREC_DTLS_HDR_LEN + rlen;
 		}
+		/* 当前数据报解完，整报消费 */
+		g->dgram_off = i + 1;
+		g->dgram_inner_off = 0;
 	}
 	return out;
 }
@@ -487,11 +509,18 @@ int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 
 		g->cached = 0;
 		g->cached_off = 0;
-		n = recvmmsg(vpninfo->dtls_fd, g->rxmsg, RX_DGRAM,
-			     MSG_DONTWAIT, NULL);
-		if (n <= 0)
-			return 0;		/* EAGAIN / 无数据 */
-		n = flatten_dtls(g, n);
+		/* 上一批未展开完的数据报优先处理，不重复收 */
+		if (g->dgram_off >= g->dgram_n) {
+			g->dgram_n = recvmmsg(vpninfo->dtls_fd, g->rxmsg,
+					      RX_DGRAM, MSG_DONTWAIT, NULL);
+			if (g->dgram_n <= 0) {
+				g->dgram_n = 0;
+				return 0;	/* EAGAIN / 无数据 */
+			}
+			g->dgram_off = 0;
+			g->dgram_inner_off = 0;
+		}
+		n = flatten_dtls(g);
 		if (n == 0)
 			continue;		/* 本批全是非应用数据，继续收 */
 		r = zxsec_rl_open_dtls(g->rl, g->reciov, n,
@@ -624,12 +653,15 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
 	struct pkt *pkts[RX_RECS];
 	struct iovec in[RX_RECS], dgram[RX_RECS];
 	struct mmsghdr msg[RX_RECS];
-	uint8_t outbuf[RX_RECS * 1700];
+	uint8_t *outbuf = g->tx_outbuf;
+	size_t outcap = RX_RECS * RX_BUF;
 	size_t outlen = 0;
 	int np = 0, n_dgrams = 0, sent, r;
 
 	if (vpninfo->dtls_compr)
 		return -ENOSYS;
+	if (!outbuf)
+		return -ENOMEM;
 
 	while (vpninfo->outgoing_queue.head && np < RX_RECS) {
 		struct pkt *this = dequeue_packet(&vpninfo->outgoing_queue);
@@ -644,7 +676,7 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
 	if (!np)
 		return 0;
 
-	r = zxsec_rl_seal(g->rl, 1, in, np, outbuf, sizeof(outbuf), &outlen,
+	r = zxsec_rl_seal(g->rl, 1, in, np, outbuf, outcap, &outlen,
 			  dgram, np, &n_dgrams);
 	if (r) {
 		/* 失败：按逆序 requeue，保持原顺序 */
