@@ -188,6 +188,24 @@ mmap 的 WC arena 尾部**（数据槽占前部，两者不重叠），ioctl 传
   一次分配），降低主循环栈压力。
 - 单 op 的 `max_data` 按驱动 `max_op_len`（65280）clamp，不再用仅按槽位
   算出的 65392，避免边界长度的报文被驱动拒绝。
+- 单包写（DPD/keepalive）的 1700B 栈缓冲改为复用 `g_zx.tx_outbuf`；
+  单包写与批量写都在主循环串行调用，不会重入。
+
+### 9. NPU 忙退避与批量完整性
+
+NPU 被其他用途占用时驱动返回 `EBUSY`（inflight 满 / slot 用尽 / reset 锁
+竞争），这几种都发生在整批下发之前，没有部分提交。之前它和普通 ioctl 错误
+一样直接触发断链重协商；现在做两级短退避：
+
+- record 层 `rl_submit()`：8 × 500us（约 4ms），耗尽后返回 `-EBUSY`；
+- glue 层（DTLS/CSTP 收发与封包路径）：再兜底 4 × 2ms。
+
+退避期间输入缓冲保持有效；DTLS 收包会回退 `dgram_off`/`dgram_inner_off`
+游标，避免已由 `recvmmsg` 收走的数据报在重试时静默丢失。全部重试失败后
+仍按原逻辑处理（重连），不会无限阻塞主循环。
+
+另外，`SUBMIT_BATCH` 成功后会校验 `sb.done == count`。驱动只在整体成功时
+写 `done`，若出现部分完成，未处理项的 `status` 还是旧值，不能当成功。
 
 ## 补丁做了什么
 

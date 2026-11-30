@@ -26,6 +26,10 @@
 
 #define ZXREC_AAD_OFF    128
 
+/* NPU 忙时的短退避参数：8 次 × 500us ≈ 4ms 上限 */
+#define ZXREC_BUSY_RETRIES  8
+#define ZXREC_BUSY_USLEEP   500
+
 /* 诊断：ZXREC_DBG=1 时打印每个失败分支（selftest/现场排障用） */
 #include <stdio.h>
 #define ZXDBG(...)  do { if (zxdbg()) fprintf(stderr, "[zxdbg] " __VA_ARGS__); } while (0)
@@ -362,6 +366,7 @@ static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
     struct zx_sec_batch sb;
     int i, bad = 0;
     int use_arena = (rl->ops_off != 0 && !zx_one_mode());
+    int busy_retries = 0;
 
     if (zx_one_mode()) {
         for (i = 0; i < n; i++) {
@@ -390,6 +395,20 @@ static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
         if (ioctl(rl->fd, ZXSEC_IOC_SUBMIT_BATCH, &sb) >= 0)
             break;
 
+        /* NPU 被其他用途占用时驱动返回 -EBUSY（inflight 满 / slot 用尽 /
+         * reset 锁竞争），都是瞬时状态且发生在整批下发之前，没有部分提交。
+         * 短退避重试；仍失败则返回 -EBUSY 由上层决定（glue 另有兜底重试），
+         * 而非把它当成普通 ioctl 错误。总上限约 4ms，避免阻塞主循环。 */
+        if (errno == EBUSY && busy_retries < ZXREC_BUSY_RETRIES) {
+            busy_retries++;
+            ZXDBG("SUBMIT_BATCH busy, retry %d/%d\n",
+                  busy_retries, ZXREC_BUSY_RETRIES);
+            usleep(ZXREC_BUSY_USLEEP);
+            continue;
+        }
+        if (errno == EBUSY)
+            return -EBUSY;
+
         /* 老内核/固件不认 ARENA_OPS（驱动会 -EINVAL），或 arena 地址
          * 不可 copy_from_user：关掉该路径，用同一批 ops 的真实地址重试。
          * reqs 指向 arena 尾部的数组，普通路径的 copy_*_user 同样合法。 */
@@ -408,6 +427,14 @@ static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
      * 旧逆向头把 +16 误命名为 result，这里按官方字段打印。 */
     ZXDBG("SUBMIT_BATCH done: done=%u poll_completed=%u\n",
           sb.done, sb.poll_completed);
+    /* 驱动只在 zx_sec_submit_ops_kern() 整体成功时写 done=count。
+     * 若 ioctl 返回 0 而 done < count，说明有 op 未被处理，它们的
+     * status 还是提交前的旧值（通常 0），不能当成功往下走。 */
+    if (sb.done != (uint32_t)n) {
+        ZXDBG("SUBMIT_BATCH incomplete: done=%u expected=%d\n",
+              sb.done, n);
+        return -EIO;
+    }
     /* 逐项检查 per-op status（硬件对非空 GCM 解密不验 tag，另做软件校验） */
     for (i = 0; i < n; i++)
         if (reqs[i].status < 0) {

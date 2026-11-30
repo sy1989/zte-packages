@@ -56,6 +56,10 @@ extern int oc_zxsec_gnutls_get_seq(void *session, uint64_t *read_seq,
 
 #define RX_DGRAM 16            /* 每次 recvmmsg 收的数据报数（= 批量上限）*/
 #define RX_RECS  ZXREC_MAX_BATCH /* 展开后单批记录上限（= 硬件 max_batch） */
+
+/* NPU 忙时 glue 层重试上限（record 层已先做 8×500us，这里兜底 4×2ms） */
+#define ZXSEC_GLUE_BUSY_RETRIES  4
+#define ZXSEC_GLUE_BUSY_USLEEP   2000
 #define RX_BUF   1700          /* > MTU；DTLS 数据报上限 */
 
 /* CSTP/TCP：记录上限 16K 明文，但 TCP 一次 read 可能带回多条记录 */
@@ -505,7 +509,7 @@ int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 	struct zxsec_glue *g = &g_zx;
 
 	while (g->cached_off >= g->cached) {
-		int n, r;
+		int n, r, busy = 0;
 
 		g->cached = 0;
 		g->cached_off = 0;
@@ -523,8 +527,25 @@ int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 		n = flatten_dtls(g);
 		if (n == 0)
 			continue;		/* 本批全是非应用数据，继续收 */
-		r = zxsec_rl_open_dtls(g->rl, g->reciov, n,
-				       g->plain, g->plain_len, g->types);
+		/* flatten 会推进 dgram_off；若解密因 NPU 忙失败，必须回退
+		 * 这两个游标再重试，否则已收走的数据报会静默丢失。 */
+		{
+			int saved_off = g->dgram_off;
+			size_t saved_inner = g->dgram_inner_off;
+
+			do {
+				r = zxsec_rl_open_dtls(g->rl, g->reciov, n,
+						      g->plain, g->plain_len,
+						      g->types);
+				if (r != -EBUSY)
+					break;
+				g->dgram_off = saved_off;
+				g->dgram_inner_off = saved_inner;
+				busy++;
+				if (busy < ZXSEC_GLUE_BUSY_RETRIES)
+					usleep(ZXSEC_GLUE_BUSY_USLEEP);
+			} while (busy < ZXSEC_GLUE_BUSY_RETRIES);
+		}
 		if (r) {
 			vpn_progress(vpninfo, PRG_ERR,
 				     _("ZXSEC: DTLS batch decrypt failed: %s\n"),
@@ -560,14 +581,27 @@ int zxsec_dtls_write(struct openconnect_info *vpninfo, void *buf, int len)
 {
 	struct zxsec_glue *g = &g_zx;
 	struct iovec in = { buf, (size_t)len };
-	uint8_t outbuf[1700];
+	/* 复用批量路径的堆缓冲：单包写（DPD/keepalive）与批量写都在主循环
+	 * 里串行调用，不会重入；栈上不再放 1700B。 */
+	uint8_t *outbuf = g->tx_outbuf;
+	size_t outcap = RX_RECS * RX_BUF;
 	size_t outlen = 0;
 	struct iovec dgram[1];
 	int nd = 0;
 	int r;
 
-	r = zxsec_rl_seal(g->rl, 1, &in, 1, outbuf, sizeof(outbuf), &outlen,
-			  dgram, 1, &nd);
+	if (!outbuf) {
+		vpn_progress(vpninfo, PRG_ERR, _("ZXSEC: tx buffer unavailable\n"));
+		return -EIO;
+	}
+
+	for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
+		r = zxsec_rl_seal(g->rl, 1, &in, 1, outbuf, outcap, &outlen,
+				  dgram, 1, &nd);
+		if (r != -EBUSY)
+			break;
+		usleep(ZXSEC_GLUE_BUSY_USLEEP);
+	}
 	if (r) {
 		vpn_progress(vpninfo, PRG_ERR,
 			     _("ZXSEC: DTLS seal failed: %s\n"), strerror(-r));
@@ -676,8 +710,15 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
 	if (!np)
 		return 0;
 
-	r = zxsec_rl_seal(g->rl, 1, in, np, outbuf, outcap, &outlen,
-			  dgram, np, &n_dgrams);
+	/* NPU 忙时重试：in[] 与 pkts[] 全部保持有效，无需 requeue。
+	 * record 层已做短退避，这里只兜底极少数持续忙的情况。 */
+	for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
+		r = zxsec_rl_seal(g->rl, 1, in, np, outbuf, outcap, &outlen,
+				  dgram, np, &n_dgrams);
+		if (r != -EBUSY)
+			break;
+		usleep(ZXSEC_GLUE_BUSY_USLEEP);
+	}
 	if (r) {
 		/* 失败：按逆序 requeue，保持原顺序 */
 		for (int i = np - 1; i >= 0; i--)
@@ -1047,8 +1088,15 @@ have_plain:
 				size_t off = 0;
 				int i, r;
 
-				r = zxsec_rl_open_tls(g->tls_rl, recs, nrecs,
-						      out, outlen, types);
+				/* consumed 在解密成功后才推进，recs[] 期间保持
+				 * 有效，NPU 忙时可直接重试整批。 */
+				for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
+					r = zxsec_rl_open_tls(g->tls_rl, recs, nrecs,
+							      out, outlen, types);
+					if (r != -EBUSY)
+						break;
+					usleep(ZXSEC_GLUE_BUSY_USLEEP);
+				}
 				if (r) {
 					vpn_progress(vpninfo, PRG_ERR,
 						     _("ZXSEC: CSTP decrypt failed: %s\n"),
@@ -1270,8 +1318,14 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 			}
 		}
 
-		r = zxsec_rl_seal(g->tls_rl, 0, iov, nchunk, g->tls_txbuf, CSTP_TXBUF,
-				  &outlen, NULL, 0, NULL);
+		for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
+			r = zxsec_rl_seal(g->tls_rl, 0, iov, nchunk,
+					  g->tls_txbuf, CSTP_TXBUF,
+					  &outlen, NULL, 0, NULL);
+			if (r != -EBUSY)
+				break;
+			usleep(ZXSEC_GLUE_BUSY_USLEEP);
+		}
 		if (r) {
 			vpn_progress(vpninfo, PRG_ERR,
 				     _("ZXSEC: CSTP seal failed: %s\n"), strerror(-r));
