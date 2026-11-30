@@ -170,14 +170,20 @@ ZXSEC: DTLS batch record layer ENABLED (AES-128-GCM)
 ### 7. ARENA_OPS（免拷贝提交）
 
 批量提交默认使用 ZWRT 内核的 `ZX_SEC_BATCH_F_ARENA_OPS`：**ops 数组直接放在
-mmap 的 WC arena 尾部**（数据槽占前部，两者不重叠），ioctl 传 arena 内字节偏移，
-省掉每次 `copy_from_user` + `copy_to_user`（16 × 64B × 2 ≈ 2 KiB/批）。
-不改变 batch 上限（仍为 16）或 arena 大小，NPU 侧资源占用与普通路径完全相同。
+mmap 的 WC arena 尾部**，ioctl 传 arena 内字节偏移，省掉每次
+`copy_from_user` + `copy_to_user`（16 × 64B × 2 ≈ 2 KiB/批）。
+不改变 batch 上限（仍为 16）、槽数或 arena 大小，NPU 侧资源占用与普通路径完全相同。
+
+布局：ops 贴 arena 末 1 KiB，与它重叠的那一个数据槽把 payload 上限让出这部分
+（`cap`，实测 `65280 → 64368`），其余槽不受影响。这样即使 arena 被 16 个槽占满
+（设备的 1 MiB / 64 KiB / 16 槽）也能启用——旧布局要求 `arena ≥ 数据区 + ops`
+额外空间，在这类设备上会退化成 `ops_off=0`。真实 MTU 1500 远小于 cap，无实际影响；
+ARENA_OPS 回退后该槽自动恢复满 payload。
 
 - 若内核/固件不认该 flag（ioctl 返回 `EINVAL`/`EFAULT`），自动回退到普通用户
   指针路径，只回退一次，功能不受影响。
 - `ZXREC_ARENA_OPS=0` 可强制关闭（对照测试用）；init 日志里的 `ops_off=...`
-  表示已启用，`ops_off=0` 表示走普通路径。
+  表示已启用，`ops_off=0` 表示走普通路径；`cap=` 是该槽收紧后的 payload 上限。
 - `ZXREC_SUBMIT_ONE=1` 的逐条模式与该 flag 互斥，自动走普通路径。
 
 ### 8. 收包批量与栈占用

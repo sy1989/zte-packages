@@ -93,6 +93,7 @@ struct zxsec_rl {
      * 见 rl_submit() 的探测/回退。 */
     uint32_t ops_off;
     size_t   max_data;
+    size_t   max_data_arena;   /* ops 数组所在槽的 payload 上限（< max_data）*/
     struct zxrec_dir r, w;
     int      is_dtls;
     /* 统计 */
@@ -140,27 +141,42 @@ int zxsec_rl_init(struct zxsec_rl **out)
         rl->max_data = slot_max < hw_max ? slot_max : hw_max;
     }
 
-    /* ARENA_OPS 布局：数据槽占前 max_batch*slot_size 字节，ops 数组贴
-     * arena 尾部，两者不能重叠。例：2MiB arena / 64KiB slot / batch 16
-     * → 数据区 1MiB，ops 16*64=1KiB，偏移 2MiB-1KiB，安全。
+    /* ARENA_OPS 布局：ops 数组贴 arena 尾部。
+     * 数据槽仍占前 max_batch*slot_size 字节、槽数与批深度都不变；与 ops
+     * 重叠的那一个槽把 payload 上限让出 ops_bytes（见 rl_slot_cap）。
+     * 这样 1MiB arena / 64KiB slot / batch16（16 槽正好占满）也能启用，
+     * 不必像旧布局那样要求 arena >= 数据区 + ops 额外空间。
      * 不主动调大 arena，NPU 侧资源占用与原路径完全一致。 */
     {
         uint32_t ops_bytes = (uint32_t)(ZXREC_MAX_BATCH * sizeof(struct zx_sec_op));
         uint32_t data_end  = rl->max_batch * rl->slot_size;
         const char *env = getenv("ZXREC_ARENA_OPS");
 
+        rl->max_data_arena = rl->max_data;
         if (!(env && !strcmp(env, "0")) &&
-            rl->arena_size >= data_end + ops_bytes)
-            rl->ops_off = rl->arena_size - ops_bytes;
+            rl->arena_size >= data_end && rl->arena_size > ops_bytes) {
+            uint32_t off = rl->arena_size - ops_bytes;   /* ops_bytes=1KiB，天然 8 对齐 */
+            uint32_t ops_slot = (off / rl->slot_size) * rl->slot_size;
+            uint32_t room = off - ops_slot;   /* ops 槽起点到 ops 起点的字节数 */
+            /* ops 所在槽要同时放 AAD(128) + payload + tag(16)。留不下就禁用。
+             * 用 room 与固定开销比，避免无符号减法下溢成巨大值。 */
+            if (room >= ZXREC_AAD_OFF + ZXREC_TAG_LEN + 64) {
+                size_t cap = (size_t)room - ZXREC_AAD_OFF - ZXREC_TAG_LEN;
+
+                rl->ops_off = off;
+                if (cap < rl->max_data_arena)
+                    rl->max_data_arena = cap;
+            }
+        }
     }
 
     memset(&sa, 0, sizeof(sa));
     sa.size = rl->arena_size;
     if (ioctl(rl->fd, ZXSEC_IOC_SET_ARENA, &sa) < 0)
         ZXDBG("SET_ARENA failed: errno=%d (%s)\n", errno, strerror(errno));
-    ZXDBG("init: arena_size=%u slot_size=%u max_batch=%u nslots=%u max_data=%zu ops_off=%u%s\n",
+    ZXDBG("init: arena_size=%u slot_size=%u max_batch=%u nslots=%u max_data=%zu ops_off=%u cap=%zu%s\n",
           rl->arena_size, rl->slot_size, rl->max_batch, rl->nslots, rl->max_data,
-          rl->ops_off, rl->ops_off ? " (ARENA_OPS)" : "");
+          rl->ops_off, rl->max_data_arena, rl->ops_off ? " (ARENA_OPS)" : "");
 
     rl->arena = mmap(NULL, rl->arena_size, PROT_READ | PROT_WRITE,
                      MAP_SHARED, rl->fd, 0);
@@ -360,6 +376,16 @@ static struct zx_sec_op *rl_ops_buf(struct zxsec_rl *rl,
                        : stack_ops;
 }
 
+/* 单个槽允许的 payload：ARENA_OPS 下 ops 与最后一个数据槽共用 arena
+ * 尾部，该槽要把尾部 ops_bytes 让出来，payload 上限相应收紧。其他槽
+ * 不受影响，仍用 rl->max_data。调用方传入的是该槽的 slot_base。 */
+static size_t rl_slot_cap(struct zxsec_rl *rl, uint32_t slot_base)
+{
+    if (rl->ops_off && (uint32_t)(rl->ops_off - slot_base) < rl->slot_size)
+        return rl->max_data_arena;
+    return rl->max_data;
+}
+
 static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
                      int n)
 {
@@ -499,14 +525,15 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
     }
 
     for (int i = 0; i < n; i++) {
-        if (in[i].iov_len == 0 || in[i].iov_len > rl->max_data) {
-            ZXDBG("seal: bad iov_len=%zu (max_data=%zu)\n",
-                  in[i].iov_len, rl->max_data);
+        slot_base[i] = (uint32_t)i * rl->slot_size;
+        if (in[i].iov_len == 0 ||
+            in[i].iov_len > rl_slot_cap(rl, slot_base[i])) {
+            ZXDBG("seal: bad iov_len=%zu slot=%u cap=%zu\n",
+                  in[i].iov_len, slot_base[i], rl_slot_cap(rl, slot_base[i]));
             return -EINVAL;
         }
         seq8[i] = is_dtls ? (((uint64_t)d->epoch << 48) | (d->seq & 0xffffffffffffULL))
                           : d->seq;
-        slot_base[i] = (uint32_t)i * rl->slot_size;
         ct_len[i] = in[i].iov_len;
 
         uint8_t *slot = rl->arena + slot_base[i];
@@ -668,13 +695,14 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                   i, ct_len[i], len - ZXREC_DTLS_HDR_LEN);
             return -EBADMSG;
         }
-        if (ct_len[i] > rl->max_data) {
-            ZXDBG("open_dtls[%d]: ct too big %zu\n", i, ct_len[i]);
+        slot_base[i] = (uint32_t)i * rl->slot_size;
+        if (ct_len[i] > rl_slot_cap(rl, slot_base[i])) {
+            ZXDBG("open_dtls[%d]: ct too big %zu cap=%zu\n",
+                  i, ct_len[i], rl_slot_cap(rl, slot_base[i]));
             return -EINVAL;
         }
 
         seq8[i] = ((uint64_t)epoch << 48) | seq48;
-        slot_base[i] = (uint32_t)i * rl->slot_size;
         uint8_t *slot = rl->arena + slot_base[i];
         build_aad(slot, seq8[i], ct_len[i], 1);
         /* 密文 + tag 一起拷入（跳过 8 字节显式 nonce） */
@@ -761,8 +789,9 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
                       i, ct_len[i], len - ZXREC_TLS_HDR_LEN);
                 return -EBADMSG;
             }
-            if (ct_len[i] > rl->max_data) {
-                ZXDBG("open_tls[%d]: ct too big %zu\n", i, ct_len[i]);
+            if (ct_len[i] > rl_slot_cap(rl, (uint32_t)i * rl->slot_size)) {
+                ZXDBG("open_tls[%d]: ct too big %zu cap=%zu\n",
+                      i, ct_len[i], rl_slot_cap(rl, (uint32_t)i * rl->slot_size));
                 return -EINVAL;
             }
             /* 读方向没有显式 nonce：用内部计数器。批内逐条递增
@@ -787,8 +816,9 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
                 ZXDBG("open_tls[%d]: payload < tag\n", i);
                 return -EBADMSG;
             }
-            if (ct_len[i] > rl->max_data) {
-                ZXDBG("open_tls[%d]: ct too big %zu\n", i, ct_len[i]);
+            if (ct_len[i] > rl_slot_cap(rl, (uint32_t)i * rl->slot_size)) {
+                ZXDBG("open_tls[%d]: ct too big %zu cap=%zu\n",
+                      i, ct_len[i], rl_slot_cap(rl, (uint32_t)i * rl->slot_size));
                 return -EINVAL;
             }
 
