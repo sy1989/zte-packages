@@ -85,6 +85,9 @@ struct zxsec_rl {
     int      fd;
     uint8_t *arena;
     uint32_t arena_size, slot_size, nslots, max_batch;
+    /* ARENA_OPS: ops 数组在 arena 内的字节偏移；0 = 用普通用户指针。
+     * 见 rl_submit() 的探测/回退。 */
+    uint32_t ops_off;
     size_t   max_data;
     struct zxrec_dir r, w;
     int      is_dtls;
@@ -126,12 +129,27 @@ int zxsec_rl_init(struct zxsec_rl **out)
     rl->nslots   = rl->arena_size / rl->slot_size;
     rl->max_data = rl->slot_size - ZXREC_AAD_OFF - ZXREC_TAG_LEN;
 
+    /* ARENA_OPS 布局：数据槽占前 max_batch*slot_size 字节，ops 数组贴
+     * arena 尾部，两者不能重叠。例：2MiB arena / 64KiB slot / batch 16
+     * → 数据区 1MiB，ops 16*64=1KiB，偏移 2MiB-1KiB，安全。
+     * 不主动调大 arena，NPU 侧资源占用与原路径完全一致。 */
+    {
+        uint32_t ops_bytes = (uint32_t)(ZXREC_MAX_BATCH * sizeof(struct zx_sec_op));
+        uint32_t data_end  = rl->max_batch * rl->slot_size;
+        const char *env = getenv("ZXREC_ARENA_OPS");
+
+        if (!(env && !strcmp(env, "0")) &&
+            rl->arena_size >= data_end + ops_bytes)
+            rl->ops_off = rl->arena_size - ops_bytes;
+    }
+
     memset(&sa, 0, sizeof(sa));
     sa.size = rl->arena_size;
     if (ioctl(rl->fd, ZXSEC_IOC_SET_ARENA, &sa) < 0)
         ZXDBG("SET_ARENA failed: errno=%d (%s)\n", errno, strerror(errno));
-    ZXDBG("init: arena_size=%u slot_size=%u max_batch=%u nslots=%u max_data=%zu\n",
-          rl->arena_size, rl->slot_size, rl->max_batch, rl->nslots, rl->max_data);
+    ZXDBG("init: arena_size=%u slot_size=%u max_batch=%u nslots=%u max_data=%zu ops_off=%u%s\n",
+          rl->arena_size, rl->slot_size, rl->max_batch, rl->nslots, rl->max_data,
+          rl->ops_off, rl->ops_off ? " (ARENA_OPS)" : "");
 
     rl->arena = mmap(NULL, rl->arena_size, PROT_READ | PROT_WRITE,
                      MAP_SHARED, rl->fd, 0);
@@ -322,11 +340,21 @@ static int zx_one_mode(void)
     return v;
 }
 
+/* ops 存放位置：ARENA_OPS 启用时直接用 arena 尾部的数组（调用方填充
+ * 时即写入 WC arena），否则退回调用方栈上的数组。 */
+static struct zx_sec_op *rl_ops_buf(struct zxsec_rl *rl,
+                                    struct zx_sec_op *stack_ops)
+{
+    return rl->ops_off ? (struct zx_sec_op *)(rl->arena + rl->ops_off)
+                       : stack_ops;
+}
+
 static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
                      int n)
 {
     struct zx_sec_batch sb;
     int i, bad = 0;
+    int use_arena = (rl->ops_off != 0 && !zx_one_mode());
 
     if (zx_one_mode()) {
         for (i = 0; i < n; i++) {
@@ -345,10 +373,26 @@ static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
         return bad ? -EBADMSG : 0;
     }
 
-    memset(&sb, 0, sizeof(sb));
-    sb.ops_ptr = (uint64_t)(uintptr_t)reqs;
-    sb.count   = (uint32_t)n;
-    if (ioctl(rl->fd, ZXSEC_IOC_SUBMIT_BATCH, &sb) < 0) {
+    for (;;) {
+        memset(&sb, 0, sizeof(sb));
+        sb.ops_ptr = use_arena ? (uint64_t)rl->ops_off
+                               : (uint64_t)(uintptr_t)reqs;
+        ZXSEC_BATCH_FLAGS(sb) = use_arena ? ZX_SEC_BATCH_F_ARENA_OPS : 0U;
+        sb.count   = (uint32_t)n;
+
+        if (ioctl(rl->fd, ZXSEC_IOC_SUBMIT_BATCH, &sb) >= 0)
+            break;
+
+        /* 老内核/固件不认 ARENA_OPS（驱动会 -EINVAL），或 arena 地址
+         * 不可 copy_from_user：关掉该路径，用同一批 ops 的真实地址重试。
+         * reqs 指向 arena 尾部的数组，普通路径的 copy_*_user 同样合法。 */
+        if (use_arena && (errno == EINVAL || errno == EFAULT)) {
+            ZXDBG("ARENA_OPS unsupported (errno=%d), fallback to user ptr\n",
+                  errno);
+            rl->ops_off = 0;
+            use_arena = 0;
+            continue;
+        }
         ZXDBG("SUBMIT_BATCH ioctl failed: errno=%d (%s) count=%u\n",
               errno, strerror(errno), sb.count);
         return -EIO;
@@ -402,7 +446,8 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
                   struct iovec *dgram_out, int max_dgrams, int *n_dgrams)
 {
     struct zxrec_dir *d = &rl->w;
-    struct zx_sec_op reqs[ZXREC_MAX_BATCH];
+    struct zx_sec_op stack_ops[ZXREC_MAX_BATCH];
+    struct zx_sec_op *reqs = rl_ops_buf(rl, stack_ops);
     uint64_t seq8[ZXREC_MAX_BATCH];
     uint32_t slot_base[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
@@ -549,7 +594,8 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                        struct iovec *out, int *out_lens, uint8_t *types)
 {
     struct zxrec_dir *d = &rl->r;
-    struct zx_sec_op reqs[ZXREC_MAX_BATCH];
+    struct zx_sec_op stack_ops[ZXREC_MAX_BATCH];
+    struct zx_sec_op *reqs = rl_ops_buf(rl, stack_ops);
     uint32_t slot_base[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];
@@ -646,7 +692,8 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
                       uint8_t *types)
 {
     struct zxrec_dir *d = &rl->r;
-    struct zx_sec_op reqs[ZXREC_MAX_BATCH];
+    struct zx_sec_op stack_ops[ZXREC_MAX_BATCH];
+    struct zx_sec_op *reqs = rl_ops_buf(rl, stack_ops);
     uint32_t slot_base[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];

@@ -167,6 +167,19 @@ ZXSEC: DTLS batch record layer ENABLED (AES-128-GCM)
 `/dev/zx279133-sec` 且能找到 `zx-sec-ctl`，会顺手打印 `info` / `selftest`。
 同步方法：从 ZWRT 重新复制 `zx279133_sec.h` 覆盖本仓库同名文件即可。
 
+### 7. ARENA_OPS（免拷贝提交）
+
+批量提交默认使用 ZWRT 内核的 `ZX_SEC_BATCH_F_ARENA_OPS`：**ops 数组直接放在
+mmap 的 WC arena 尾部**（数据槽占前部，两者不重叠），ioctl 传 arena 内字节偏移，
+省掉每次 `copy_from_user` + `copy_to_user`（16 × 64B × 2 ≈ 2 KiB/批）。
+不改变 batch 上限（仍为 16）或 arena 大小，NPU 侧资源占用与普通路径完全相同。
+
+- 若内核/固件不认该 flag（ioctl 返回 `EINVAL`/`EFAULT`），自动回退到普通用户
+  指针路径，只回退一次，功能不受影响。
+- `ZXREC_ARENA_OPS=0` 可强制关闭（对照测试用）；init 日志里的 `ops_off=...`
+  表示已启用，`ops_off=0` 表示走普通路径。
+- `ZXREC_SUBMIT_ONE=1` 的逐条模式与该 flag 互斥，自动走普通路径。
+
 ## 补丁做了什么
 
 ### openssl：一个弱符号钩子

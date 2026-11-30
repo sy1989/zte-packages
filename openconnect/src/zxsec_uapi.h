@@ -27,6 +27,17 @@
 #define ZX_SEC_IOC_SUBMIT_ONE	_IOWR(ZX_SEC_IOC_MAGIC, 0x06, struct zx_sec_op)
 #endif
 
+/* ZWRT 内核补丁 257 定义了 ARENA_OPS（ops_ptr 作为 arena 内字节偏移），
+ * 但 zx-sec-ctl 自带的 UAPI 头漏了。值与内核补丁一致，回退探测见
+ * zxsec-record.c:rl_submit()。 */
+#ifndef ZX_SEC_BATCH_F_ARENA_OPS
+#define ZX_SEC_BATCH_F_ARENA_OPS	(1U << 0)
+#define ZX_SEC_BATCH_F_MASK		ZX_SEC_BATCH_F_ARENA_OPS
+#endif
+/* zx-sec-ctl 头把 batch 末字段命名为 reserved，内核补丁是
+ * union { flags, reserved } —— 同一 4 字节偏移，统一访问名。 */
+#define ZXSEC_BATCH_FLAGS(sb)	((sb).reserved)
+
 /* ---- device paths ---- */
 #define ZXSEC_DEV_SEC		ZX_SEC_DEV_PATH
 #define ZXSEC_DEV_CTL		"/dev/zx279133-ctl"
