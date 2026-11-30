@@ -155,6 +155,18 @@ ZXSEC: DTLS batch record layer ENABLED (AES-128-GCM)
 
 若只看到 `keys not captured by keyhook ... batching disabled`，说明库不是本仓库打了钩子的版本（混用了 stock `libssl`/`libgnutls`），此时会安全回退原生数据面——回到第 1 步用脚本重新接入。
 
+### 6. UAPI 头来源（与 ZWRT 同步）
+
+`openconnect/src/zx279133_sec.h` 是从 ZWRT 的
+`package/zte/zx-sec-ctl/src/zx279133_sec.h` **原样复制**的正式 UAPI 头；
+`openconnect/src/zxsec_uapi.h` 现在只是把历史名称映射到正式名称的兼容 shim，
+不再自己定义 ioctl 号或结构体布局。
+
+`setup-feed.sh` 末尾会做一次 **非阻断** 比对：SDK 里有 ZWRT 源码时若两份头
+不一致会打印 `WARN`（不改变原有 PASS/FAIL 结果）；设备上若存在
+`/dev/zx279133-sec` 且能找到 `zx-sec-ctl`，会顺手打印 `info` / `selftest`。
+同步方法：从 ZWRT 重新复制 `zx279133_sec.h` 覆盖本仓库同名文件即可。
+
 ## 补丁做了什么
 
 ### openssl：一个弱符号钩子

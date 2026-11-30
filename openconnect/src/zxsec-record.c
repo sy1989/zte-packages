@@ -38,6 +38,27 @@ static int zxdbg(void)
 }
 #define ZXREC_MAX_AAD    128
 
+/* tag 校验必须常量时间：不依赖 OpenSSL/GnuTLS 符号，两个后端通用。 */
+static int zxsec_tag_diff(const void *a, const void *b, size_t n)
+{
+    const volatile uint8_t *x = (const volatile uint8_t *)a;
+    const volatile uint8_t *y = (const volatile uint8_t *)b;
+    uint8_t diff = 0;
+
+    for (size_t i = 0; i < n; i++)
+        diff |= (uint8_t)(x[i] ^ y[i]);
+    return diff != 0;
+}
+
+/* 用户态密钥副本用完后清零（volatile 防止被优化掉）。 */
+static void zxsec_wipe(void *p, size_t n)
+{
+    volatile uint8_t *v = (volatile uint8_t *)p;
+
+    for (size_t i = 0; i < n; i++)
+        v[i] = 0;
+}
+
 /* TLS/DTLS 版本字节 */
 #define VER_TLS12_HI  0x03
 #define VER_TLS12_LO  0x03
@@ -76,8 +97,8 @@ struct zxsec_rl {
 int zxsec_rl_init(struct zxsec_rl **out)
 {
     struct zxsec_rl *rl;
-    struct zxsec_info info;
-    struct zxsec_set_arena sa;
+    struct zx_sec_info info;
+    struct zx_sec_arena_req sa;
 
     rl = calloc(1, sizeof(*rl));
     if (!rl)
@@ -106,7 +127,7 @@ int zxsec_rl_init(struct zxsec_rl **out)
     rl->max_data = rl->slot_size - ZXREC_AAD_OFF - ZXREC_TAG_LEN;
 
     memset(&sa, 0, sizeof(sa));
-    sa.arena_bytes = rl->arena_size;
+    sa.size = rl->arena_size;
     if (ioctl(rl->fd, ZXSEC_IOC_SET_ARENA, &sa) < 0)
         ZXDBG("SET_ARENA failed: errno=%d (%s)\n", errno, strerror(errno));
     ZXDBG("init: arena_size=%u slot_size=%u max_batch=%u nslots=%u max_data=%zu\n",
@@ -132,6 +153,12 @@ void zxsec_rl_close(struct zxsec_rl *rl)
         ioctl(rl->fd, ZXSEC_IOC_FREE_SESS, &rl->r.sess_id);
     if (rl->w.have_key)
         ioctl(rl->fd, ZXSEC_IOC_FREE_SESS, &rl->w.sess_id);
+    zxsec_wipe(rl->r.key, sizeof(rl->r.key));
+    zxsec_wipe(rl->w.key, sizeof(rl->w.key));
+    zxsec_wipe(rl->r.salt, sizeof(rl->r.salt));
+    zxsec_wipe(rl->w.salt, sizeof(rl->w.salt));
+    zxsec_wipe(rl->r.iv13, sizeof(rl->r.iv13));
+    zxsec_wipe(rl->w.iv13, sizeof(rl->w.iv13));
     if (rl->arena)
         munmap(rl->arena, rl->arena_size);
     close(rl->fd);
@@ -150,21 +177,24 @@ void zxsec_rl_stats(struct zxsec_rl *rl, unsigned long *seal_ops,
 
 static int rl_alloc_sess(struct zxsec_rl *rl, struct zxrec_dir *d)
 {
-    struct zxsec_alloc_sess as;
+    struct zx_sec_sess_req as;
     uint32_t old = d->sess_id;
+    int rc;
 
     memset(&as, 0, sizeof(as));
-    as.alg_bit = (d->keylen == 16) ? ZXSEC_ALG_AES128_GCM_BIT
-                                   : ZXSEC_ALG_AES256_GCM_BIT;
+    as.alg = (d->keylen == 16) ? ZXSEC_ALG_AES128_GCM_BIT
+                               : ZXSEC_ALG_AES256_GCM_BIT;
     as.key_len = (uint32_t)d->keylen;
     memcpy(as.key, d->key, d->keylen);
-    if (ioctl(rl->fd, ZXSEC_IOC_ALLOC_SESS, &as) < 0) {
+    rc = ioctl(rl->fd, ZXSEC_IOC_ALLOC_SESS, &as);
+    zxsec_wipe(as.key, sizeof(as.key));
+    if (rc < 0) {
         ZXDBG("ALLOC_SESS failed: errno=%d (%s)\n", errno, strerror(errno));
         return -EIO;
     }
     d->sess_id = as.sess_id;
     ZXDBG("alloc dir sess_id=%u alg=%u key_len=%u\n",
-          as.sess_id, as.alg_bit, as.key_len);
+          as.sess_id, as.alg, as.key_len);
     /* 换密钥时释放旧会话：sess_id=0 也是合法句柄，用 have_key 判断 */
     if (d->have_key)
         ioctl(rl->fd, ZXSEC_IOC_FREE_SESS, &old);
@@ -292,10 +322,10 @@ static int zx_one_mode(void)
     return v;
 }
 
-static int rl_submit(struct zxsec_rl *rl, struct zxsec_op_request *reqs,
+static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
                      int n)
 {
-    struct zxsec_submit_batch sb;
+    struct zx_sec_batch sb;
     int i, bad = 0;
 
     if (zx_one_mode()) {
@@ -303,11 +333,11 @@ static int rl_submit(struct zxsec_rl *rl, struct zxsec_op_request *reqs,
             if (ioctl(rl->fd, ZXSEC_IOC_SUBMIT_ONE, &reqs[i]) < 0) {
                 ZXDBG("SUBMIT_ONE ioctl failed: errno=%d (%s)\n",
                       errno, strerror(errno));
-                reqs[i].result = -EIO;
+                reqs[i].status = -EIO;
                 bad = 1;
-            } else if (reqs[i].result < 0) {
-                ZXDBG("SUBMIT_ONE op %d rejected: result=%d\n",
-                      i, reqs[i].result);
+            } else if (reqs[i].status < 0) {
+                ZXDBG("SUBMIT_ONE op %d rejected: status=%d\n",
+                      i, reqs[i].status);
                 bad = 1;
             }
         }
@@ -316,51 +346,52 @@ static int rl_submit(struct zxsec_rl *rl, struct zxsec_op_request *reqs,
     }
 
     memset(&sb, 0, sizeof(sb));
-    sb.reqs_ptr = (uint64_t)(uintptr_t)reqs;
-    sb.count    = (uint32_t)n;
+    sb.ops_ptr = (uint64_t)(uintptr_t)reqs;
+    sb.count   = (uint32_t)n;
     if (ioctl(rl->fd, ZXSEC_IOC_SUBMIT_BATCH, &sb) < 0) {
         ZXDBG("SUBMIT_BATCH ioctl failed: errno=%d (%s) count=%u\n",
               errno, strerror(errno), sb.count);
         return -EIO;
     }
-    ZXDBG("SUBMIT_BATCH done: sb.result=%d\n", sb.result);
-    /* sb.result 非 0 表示有失败项，逐项检查 reqs[i].result */
+    /* ZWRT 官方语义：done = 处理条数，poll_completed = 是否轮询完成。
+     * 旧逆向头把 +16 误命名为 result，这里按官方字段打印。 */
+    ZXDBG("SUBMIT_BATCH done: done=%u poll_completed=%u\n",
+          sb.done, sb.poll_completed);
+    /* 逐项检查 per-op status（硬件对非空 GCM 解密不验 tag，另做软件校验） */
     for (i = 0; i < n; i++)
-        if (reqs[i].result < 0) {
-            ZXDBG("BATCH op %d rejected: result=%d (len=%u)\n",
-                  i, reqs[i].result, reqs[i].data_len);
+        if (reqs[i].status < 0) {
+            ZXDBG("BATCH op %d rejected: status=%d (len=%u)\n",
+                  i, reqs[i].status, reqs[i].payload_len);
             bad = 1;
         }
     rl->batches++;
     return bad ? -EBADMSG : 0;
 }
 
-static void rl_fill_req(struct zxsec_op_request *r, uint32_t sess,
+static void rl_fill_req(struct zx_sec_op *r, uint32_t sess,
                         uint32_t slot_base, size_t data_len,
                         const uint8_t *nonce12, size_t aad_len, int is_dec)
 {
     static int w4b0 = -1;
 
     memset(r, 0, ZXSEC_REQ_SIZE);
-    r->sess_id  = sess;
+    r->sess_id = sess;
     if (w4b0 < 0) {
         const char *e = getenv("ZXREC_W4B0");
         w4b0 = e ? (int)strtol(e, NULL, 0) : 1;
     }
     /*
-     * 实测（设备 2026-11-26）：word4 字节 0 是方向位——
-     *   0 = 加密（GHASH 对 CTR 输出=密文，标准 GCM）
-     *   1 = 解密+硬件 tag 校验（tag 不匹配时 result=-EBADMSG）
-     * 默认解密方向置 1，硬件自己验 tag；ZXREC_W4B0=0 可回退到
-     * "输出 GHASH"旧行为（软件校验 tag）。
+     * ZWRT 官方 UAPI：dir@4 = 0 加密 / 1 解密，tag_len@5，aad_len@6。
+     * 默认解密置 1；ZXREC_W4B0=0 保留旧实验开关。
+     * 注意：ZWRT 驱动对非空 GCM 只做 cipher-only，tag 仍由本文件软件校验。
      */
-    ((uint8_t *)&r->word4)[0] = (uint8_t)(is_dec ? w4b0 : 0);
-    ((uint8_t *)&r->word4)[1] = ZXREC_TAG_LEN;
-    *(uint16_t *)((uint8_t *)&r->word4 + 2) = (uint16_t)aad_len;
-    r->arena_off = slot_base + ZXREC_AAD_OFF;
-    r->slot_off  = slot_base;
-    r->data_len  = (uint32_t)data_len;
-    memcpy(r->nonce, nonce12, ZXREC_NONCE_LEN);
+    r->dir = (uint8_t)(is_dec ? w4b0 : 0);
+    r->tag_len = ZXREC_TAG_LEN;
+    r->aad_len = (uint16_t)aad_len;
+    r->data_off = slot_base + ZXREC_AAD_OFF;
+    r->aad_off = slot_base;              /* 旧结构里的 slot_off，官方名为 aad_off */
+    r->payload_len = (uint32_t)data_len;
+    memcpy(r->iv, nonce12, ZXREC_NONCE_LEN);
 }
 
 /* ---------------- 加密（TX） ---------------- */
@@ -371,7 +402,7 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
                   struct iovec *dgram_out, int max_dgrams, int *n_dgrams)
 {
     struct zxrec_dir *d = &rl->w;
-    struct zxsec_op_request reqs[ZXREC_MAX_BATCH];
+    struct zx_sec_op reqs[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];
     uint32_t slot_base[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
@@ -518,7 +549,7 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                        struct iovec *out, int *out_lens, uint8_t *types)
 {
     struct zxrec_dir *d = &rl->r;
-    struct zxsec_op_request reqs[ZXREC_MAX_BATCH];
+    struct zx_sec_op reqs[ZXREC_MAX_BATCH];
     uint32_t slot_base[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];
@@ -584,8 +615,8 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
 
     /*
      * 实测（设备 2026-11-26）：硬件解密不校验 tag，而是把重算的 GCM tag
-     * 写回槽内 arena_off+data_len 处 —— tag 校验在软件做（16B memcmp，
-     * 开销可忽略）。任一记录不匹配返回 -EBADMSG。
+     * 写回槽内 data_off+payload_len 处 —— tag 校验在软件做（16B 常量时间
+     * 比较，开销可忽略）。任一记录不匹配返回 -EBADMSG。
      * ZXREC_SW_TAG=0 可关闭软件校验（硬件行为调查用）。
      */
     if (zx_sw_tag()) {
@@ -594,7 +625,7 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                                       + ZXREC_DTLS_HDR_LEN
                                       + ZXREC_EXPLICIT_IV_LEN + ct_len[i];
             const uint8_t *hw_tag = rl->arena + slot_base[i] + ZXREC_AAD_OFF + ct_len[i];
-            if (memcmp(hw_tag, wire_tag, ZXREC_TAG_LEN) != 0) {
+            if (zxsec_tag_diff(hw_tag, wire_tag, ZXREC_TAG_LEN)) {
                 ZXDBG("open_dtls[%d]: tag mismatch (seq %llu)\n",
                       i, (unsigned long long)seq8[i]);
                 return -EBADMSG;
@@ -615,7 +646,7 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
                       uint8_t *types)
 {
     struct zxrec_dir *d = &rl->r;
-    struct zxsec_op_request reqs[ZXREC_MAX_BATCH];
+    struct zx_sec_op reqs[ZXREC_MAX_BATCH];
     uint32_t slot_base[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];
@@ -730,7 +761,7 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
                                       + (tls13 ? 0 : ZXREC_EXPLICIT_IV_LEN)
                                       + ct_len[i];
             const uint8_t *hw_tag = rl->arena + slot_base[i] + ZXREC_AAD_OFF + ct_len[i];
-            if (memcmp(hw_tag, wire_tag, ZXREC_TAG_LEN) != 0) {
+            if (zxsec_tag_diff(hw_tag, wire_tag, ZXREC_TAG_LEN)) {
                 ZXDBG("open_tls[%d]: tag mismatch (seq %llu)\n",
                       i, (unsigned long long)seq8[i]);
                 if (zxdbg()) {

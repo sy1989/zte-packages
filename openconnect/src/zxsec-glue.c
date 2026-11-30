@@ -80,6 +80,24 @@ struct zxsec_pending_key {
 	uint8_t iv13[ZXREC_IV13_LEN];
 };
 
+/* 暂存密钥只在 bind 之前需要；装进硬件会话后立刻清零，连接关闭时再兜底。 */
+static void zxsec_wipe_pending(struct zxsec_pending_key *p)
+{
+	volatile uint8_t *v;
+
+	if (!p)
+		return;
+	v = (volatile uint8_t *)p->key;
+	for (size_t i = 0; i < sizeof(p->key); i++)
+		v[i] = 0;
+	v = (volatile uint8_t *)p->salt;
+	for (size_t i = 0; i < sizeof(p->salt); i++)
+		v[i] = 0;
+	v = (volatile uint8_t *)p->iv13;
+	for (size_t i = 0; i < sizeof(p->iv13); i++)
+		v[i] = 0;
+}
+
 struct zxsec_glue {
 	int enabled;                       /* DTLS gate 通过后置 1 */
 	int dtls_key[2];                   /* DTLS 0=read 1=write 已从库钩子装 key */
@@ -708,6 +726,8 @@ void zxsec_glue_tls_unbind(struct openconnect_info *vpninfo)
 	g_zx.tls_tx_len = g_zx.tls_tx_off = g_zx.tls_tx_done = 0;
 	g_zx.tls_tx_plen = 0;
 	g_zx.tls_tx_batch = 0;
+	zxsec_wipe_pending(&g_zx.pend[0]);
+	zxsec_wipe_pending(&g_zx.pend[1]);
 	g_zx.pend[0].have = g_zx.pend[1].have = 0;
 	g_zx.pend[0].tls13 = g_zx.pend[1].tls13 = 0;
 }
@@ -789,11 +809,16 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 				p->tls13 ? p->iv13[2] : p->salt[2],
 				p->tls13 ? p->iv13[3] : p->salt[3], p->ssl);
 	}
+
 	if (!g_zx.tls_key[0] || !g_zx.tls_key[1]) {
 		vpn_progress(vpninfo, PRG_DEBUG,
 			     _("ZXSEC: CSTP keys not captured, record layer disabled\n"));
 		return;
 	}
+
+	/* 两方向密钥已装进硬件会话，用户态暂存副本不再需要 */
+	zxsec_wipe_pending(&g_zx.pend[0]);
+	zxsec_wipe_pending(&g_zx.pend[1]);
 
 #ifdef OPENCONNECT_OPENSSL
 	{

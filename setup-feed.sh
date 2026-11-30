@@ -114,6 +114,30 @@ check "openconnect GnuTLS 补丁" \
 check "openconnect 双后端选项" \
 	"grep -q 'OPENCONNECT_GNUTLS' package/feeds/zte/openconnect/Config.in && grep -q 'OPENCONNECT_OPENSSL' package/feeds/zte/openconnect/Config.in"
 
+# ---- Advisory（只提示，不改变 rc / PASS / FAIL） ----
+echo
+echo "===== Advisory（非阻断） ====="
+ZWRT_UAPI="package/zte/zx-sec-ctl/src/zx279133_sec.h"
+OUR_UAPI="$ZTE_REPO/openconnect/src/zx279133_sec.h"
+if [ -f "$ZWRT_UAPI" ] && [ -f "$OUR_UAPI" ]; then
+	if cmp -s "$ZWRT_UAPI" "$OUR_UAPI"; then
+		echo "  INFO  UAPI 头与 ZWRT 一致"
+	else
+		echo "  WARN  UAPI 头与 ZWRT 不一致：$ZWRT_UAPI"
+		echo "        请从 ZWRT 重新复制 zx279133_sec.h（不影响本次接入）"
+	fi
+else
+	echo "  INFO  跳过 UAPI 比对（SDK 无 ZWRT zx-sec-ctl 源码）"
+fi
+
+if command -v zx-sec-ctl >/dev/null 2>&1 && [ -e /dev/zx279133-sec ]; then
+	echo "  INFO  设备在线，运行 zx-sec-ctl info / selftest（失败仅提示）"
+	zx-sec-ctl info || true
+	zx-sec-ctl selftest || true
+else
+	echo "  INFO  跳过设备 KAT（构建主机无 /dev/zx279133-sec）"
+fi
+
 echo
 if [ "$rc" -eq 0 ]; then
 	echo "全部 PASS：三个包已正确接入，可以 make menuconfig 了。"
