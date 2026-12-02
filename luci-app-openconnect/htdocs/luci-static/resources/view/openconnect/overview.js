@@ -22,7 +22,7 @@ var callLogs = rpc.declare({
 var callAction = rpc.declare({
 	object: 'luci.openconnect',
 	method: 'action',
-	params: [ 'name' ],
+	params: [ 'name', 'interface' ],
 	expect: { '': {} }
 });
 
@@ -54,9 +54,8 @@ function batchAvg(ops, batches) {
 }
 
 return view.extend({
-	handleCommand: function(name) {
-		var self = this;
-		return callAction(name).then(function() {
+	handleCommand: function(name, ifc) {
+		return callAction(name, ifc).then(function() {
 			window.setTimeout(function() { poll.refresh(); }, 800);
 		}).catch(function(e) {
 			ui.addNotification(null, E('p', {}, _('命令执行失败：%s').format(e.message || e)), 'error');
@@ -67,35 +66,121 @@ return view.extend({
 		return Promise.all([ callStatus(), uci.load('network') ]);
 	},
 
+	/* 单个接口：状态表 + 按钮 + 遥测表 */
+	renderIface: function(self, st, dt, prevRates) {
+		var up = (st.up == '1' || st.up === 1);
+		var ifc = st.interface || '-';
+
+		var rows = [
+			[ _('隧道 IP'), st.tunnel_ip || '-' ],
+			[ _('连接时长'), st.uptime_s ? '%d 秒'.format(st.uptime_s) : '-' ],
+			[ _('openconnect 进程'), st.procs ],
+			[ _('ZXSEC 设备'), st.zxsec_dev ? '/dev/zx279133-sec ✓' : _('不可用（回退软件加密）') ]
+		];
+
+		var statusTbl = E('table', { 'class': 'table' });
+		for (var i = 0; i < rows.length; i++)
+			statusTbl.appendChild(E('tr', {}, [
+				E('td', { 'style': 'width:33%' }, [ rows[i][0] ]),
+				E('td', {}, [ rows[i][1] ])
+			]));
+
+		var buttons = E('div', { 'style': 'margin: .6em 0' }, [
+			E('button', { 'class': 'btn cbi-button cbi-button-apply', 'click': ui.createHandlerFn(self, 'handleCommand', 'up', ifc) }, _('连接')),
+			' ',
+			E('button', { 'class': 'btn cbi-button cbi-button-remove', 'click': ui.createHandlerFn(self, 'handleCommand', 'down', ifc) }, _('断开')),
+			' ',
+			E('button', { 'class': 'btn cbi-button cbi-button-reload', 'click': ui.createHandlerFn(self, 'handleCommand', 'restart', ifc) }, _('重连')),
+			' ',
+			E('button', { 'class': 'btn cbi-button cbi-button-neutral', 'click': ui.createHandlerFn(self, 'handleCommand', 'reset_stats', ifc) }, _('清零遥测'))
+		]);
+
+		var telePart;
+		var dirs = [
+			[ _('DTLS 发送'), 'dtls_tx_pkts', 'dtls_tx_bytes' ],
+			[ _('DTLS 接收'), 'dtls_rx_pkts', 'dtls_rx_bytes' ],
+			[ _('CSTP 发送'), 'cstp_tx_pkts', 'cstp_tx_bytes' ],
+			[ _('CSTP 接收'), 'cstp_rx_pkts', 'cstp_rx_bytes' ]
+		];
+
+		if (!st.zxsec_active) {
+			telePart = E('div', { 'class': 'cbi-section-descr' },
+				_('尚未生成遥测（连接且 ZXSEC 记录层接管后自动出现）'));
+		} else {
+			var prev = prevRates[ifc] || {};
+			telePart = E('table', { 'class': 'table' });
+			telePart.appendChild(E('tr', { 'class': 'tr-table-titles' }, [
+				E('th', {}, _('方向')),
+				E('th', {}, _('字节速率')),
+				E('th', {}, _('包/调用速率')),
+				E('th', {}, _('累计字节')),
+				E('th', {}, _('包/调用数'))
+			]));
+			for (var i = 0; i < dirs.length; i++) {
+				var d = dirs[i];
+				telePart.appendChild(E('tr', {}, [
+					E('td', {}, [ d[0] ]),
+					E('td', {}, [ fmtRate(prev[d[1]], st[d[1]], dt) ]),
+					E('td', {}, [ fmtPps(prev[d[0]], st[d[0]], dt) ]),
+					E('td', {}, [ fmtBytes(st[d[1]]) ]),
+					E('td', {}, [ st[d[0]] ])
+				]));
+			}
+			telePart.appendChild(E('tr', {}, [
+				E('td', {}, [ _('DTLS 记录层') ]),
+				E('td', { 'colspan': 4 }, [
+					_('加密 %d 条 / %d 批（%s 条/批），解密 %d 条').format(
+						st.dtls_seal_ops || 0, st.dtls_batches || 0,
+						batchAvg(st.dtls_seal_ops, st.dtls_batches),
+						st.dtls_open_ops || 0)
+				])
+			]));
+			telePart.appendChild(E('tr', {}, [
+				E('td', {}, [ _('CSTP 记录层') ]),
+				E('td', { 'colspan': 4 }, [
+					_('加密 %d 条 / %d 批（%s 条/批），解密 %d 条').format(
+						st.cstp_seal_ops || 0, st.cstp_batches || 0,
+						batchAvg(st.cstp_seal_ops, st.cstp_batches),
+						st.cstp_open_ops || 0)
+				])
+			]));
+		}
+
+		return E('div', { 'class': 'cbi-map', 'style': 'margin-bottom:1em' }, [
+			E('h3', {}, [ ifc, ' ', up ? E('span', { 'class': 'label success' }, _('已连接')) : E('span', { 'class': 'label' }, _('未连接')) ]),
+			statusTbl,
+			buttons,
+			E('h3', {}, _('ZXSEC 硬件遥测')),
+			telePart
+		]);
+	},
+
 	render: function(st0) {
 		var self = this;
-		var prev = st0 || {};
+		var prevRates = {};   /* ifc -> 上一轮计数（算速率用） */
 		var prevTime = Date.now();
 
-		var connBox = E('table', { 'class': 'table' });
-		var teleBox = E('table', { 'class': 'table' });
+		var connWrap = E('div', {});
 		var logBody = E('pre', { 'style': 'max-height:220px; overflow:auto; font-size:small' }, [ _('加载中…') ]);
 
-		var statusCard = E('div', { 'class': 'cbi-map' }, [
-			E('h3', {}, _('连接状态')),
-			connBox,
-			E('div', { 'style': 'margin: .6em 0' }, [
-				E('button', { 'class': 'btn cbi-button cbi-button-apply', 'click': ui.createHandlerFn(self, 'handleCommand', 'up') }, _('连接')),
-				' ',
-				E('button', { 'class': 'btn cbi-button cbi-button-remove', 'click': ui.createHandlerFn(self, 'handleCommand', 'down') }, _('断开')),
-				' ',
-				E('button', { 'class': 'btn cbi-button cbi-button-reload', 'click': ui.createHandlerFn(self, 'handleCommand', 'restart') }, _('重连')),
-				' ',
-				E('button', { 'class': 'btn cbi-button cbi-button-neutral', 'click': ui.createHandlerFn(self, 'handleCommand', 'reset_stats') }, _('清零遥测'))
-			])
-		]);
+		var renderAll = function(st) {
+			connWrap.replaceChildren();
+			var list = (st && st.interfaces) || [];
+			for (var i = 0; i < list.length; i++) {
+				connWrap.appendChild(self.renderIface(self, list[i], prevTime ? Date.now() - prevTime : 0, prevRates));
+				prevRates[list[i].interface] = list[i];
+			}
+			if (!list.length)
+				connWrap.appendChild(E('div', { 'class': 'cbi-section-descr' },
+					_('还没有 proto=openconnect 的接口，在下方“VPN 接口”里添加。')));
+			if (st && st.npu_tun)
+				connWrap.appendChild(E('div', { 'class': 'cbi-map' }, [
+					E('h3', {}, _('NPU tun 直灌（全局）')),
+					E('pre', { 'style': 'white-space:pre-wrap; margin:0; font-size:small' }, [ st.npu_tun ])
+				]));
+		};
 
-		var teleCard = E('div', { 'class': 'cbi-map' }, [
-			E('h3', {}, _('ZXSEC 硬件遥测')),
-			E('div', { 'class': 'cbi-section-descr' },
-				_('DTLS 的「包/调用」为数据报速率，CSTP 为读写调用速率。条/批 = 每批平均记录数，是硬件批量生效与否的直接指标。')),
-			teleBox
-		]);
+		renderAll(st0);
 
 		var logCard = E('div', { 'class': 'cbi-map' }, [
 			E('h3', {}, _('日志')),
@@ -103,7 +188,7 @@ return view.extend({
 		]);
 
 		var map = new form.Map('network', _('OpenConnect VPN 接口'),
-			_('netifd 接口（proto=openconnect）。ZXSEC 硬件记录层在协商出 DTLS1.2 / CSTP TLS1.2+ AES-GCM 时自动接管，无需额外开关。'));
+			_('每个 proto=openconnect 的接口都是一条独立的客户端连接（各自的 openconnect 进程与遥测）。ZXSEC 硬件记录层在协商出 DTLS1.2 / CSTP TLS1.2+ AES-GCM 时自动接管，无需额外开关。'));
 
 		var s = map.section(form.GridSection, 'interface', _('VPN 接口'));
 		s.anonymous = true;
@@ -147,89 +232,22 @@ return view.extend({
 		s.taboption('advanced', form.Value, 'proxy', _('代理服务器'));
 		s.taboption('advanced', form.Value, 'reconnect_timeout', _('重连超时（秒）'));
 
-		var root = E('div', {}, [ statusCard, teleCard, E('div', { 'id': 'oc-map-holder' }), logCard ]);
+		var root = E('div', {}, [
+			E('div', { 'class': 'cbi-map' }, [
+				E('h3', {}, _('连接状态')),
+				connWrap
+			]),
+			E('div', { 'id': 'oc-map-holder' }),
+			logCard
+		]);
 
 		return map.render().then(function(mapNode) {
 			root.querySelector('#oc-map-holder').appendChild(mapNode);
 
 			poll.add(function() {
 				return callStatus().then(function(next) {
-					var now = Date.now();
-					var dt = now - prevTime;
-					var up = (next.up == '1' || next.up === 1);
-
-					/* 状态表 */
-					var rows = [
-						[ _('接口'), next.interface || '-' ],
-						[ _('状态'), up ? _('已连接') : _('未连接') ],
-						[ _('隧道 IP'), next.tunnel_ip || '-' ],
-						[ _('连接时长'), next.uptime_s ? '%d 秒'.format(next.uptime_s) : '-' ],
-						[ _('openconnect 进程'), next.procs ],
-						[ _('ZXSEC 设备'), next.zxsec_dev ? '/dev/zx279133-sec ✓' : _('不可用（回退软件加密）') ],
-						[ _('遥测数据'), next.zxsec_active ? ('seq ' + next.seq) : _('尚未生成（连接后自动出现）') ]
-					];
-					if (next.npu_tun)
-						rows.push([ _('NPU tun 直灌'),
-							E('pre', { 'style': 'white-space:pre-wrap; margin:0; font-size:small' }, [ next.npu_tun ]) ]);
-
-					var tbl = E('table', { 'class': 'table' });
-					for (var i = 0; i < rows.length; i++)
-						tbl.appendChild(E('tr', {}, [
-							E('td', { 'style': 'width:33%' }, [ rows[i][0] ]),
-							E('td', {}, [ rows[i][1] ])
-						]));
-					connBox.parentNode.replaceChild(tbl, connBox);
-					connBox = tbl;
-
-					/* 遥测表（含速率） */
-					var dirs = [
-						[ _('DTLS 发送'), 'dtls_tx_pkts', 'dtls_tx_bytes' ],
-						[ _('DTLS 接收'), 'dtls_rx_pkts', 'dtls_rx_bytes' ],
-						[ _('CSTP 发送'), 'cstp_tx_pkts', 'cstp_tx_bytes' ],
-						[ _('CSTP 接收'), 'cstp_rx_pkts', 'cstp_rx_bytes' ]
-					];
-					var tt = E('table', { 'class': 'table' });
-					tt.appendChild(E('tr', { 'class': 'tr-table-titles' }, [
-						E('th', {}, _('方向')),
-						E('th', {}, _('字节速率')),
-						E('th', {}, _('包/调用速率')),
-						E('th', {}, _('累计字节')),
-						E('th', {}, _('包/调用数'))
-					]));
-					for (var i = 0; i < dirs.length; i++) {
-						var d = dirs[i];
-						var active = next.zxsec_active;
-						tt.appendChild(E('tr', {}, [
-							E('td', {}, [ d[0] ]),
-							E('td', {}, [ active ? fmtRate(prev[d[1]], next[d[1]], dt) : '-' ]),
-							E('td', {}, [ active ? fmtPps(prev[d[0]], next[d[0]], dt) : '-' ]),
-							E('td', {}, [ active ? fmtBytes(next[d[1]]) : '-' ]),
-							E('td', {}, [ active ? next[d[0]] : '-' ])
-						]));
-					}
-					tt.appendChild(E('tr', {}, [
-						E('td', {}, [ _('DTLS 记录层') ]),
-						E('td', { 'colspan': 4 }, [
-							_('加密 %d 条 / %d 批（%s 条/批），解密 %d 条').format(
-								next.dtls_seal_ops || 0, next.dtls_batches || 0,
-								batchAvg(next.dtls_seal_ops, next.dtls_batches),
-								next.dtls_open_ops || 0)
-						])
-					]));
-					tt.appendChild(E('tr', {}, [
-						E('td', {}, [ _('CSTP 记录层') ]),
-						E('td', { 'colspan': 4 }, [
-							_('加密 %d 条 / %d 批（%s 条/批），解密 %d 条').format(
-								next.cstp_seal_ops || 0, next.cstp_batches || 0,
-								batchAvg(next.cstp_seal_ops, next.cstp_batches),
-								next.cstp_open_ops || 0)
-						])
-					]));
-					teleBox.parentNode.replaceChild(tt, teleBox);
-					teleBox = tt;
-
-					prev = next;
-					prevTime = now;
+					renderAll(next);
+					prevTime = Date.now();
 				});
 			}, 5);
 

@@ -65,9 +65,30 @@ extern int oc_zxsec_gnutls_get_seq(void *session, uint64_t *read_seq,
 #define RX_BUF   1700          /* > MTU；DTLS 数据报上限 */
 
 /* LuCI 遥测导出：每秒把方向计数与记录层统计写到 /var/run（tmp+rename 原子替换）。
- * rpcd 插件读这个文件给 luci-app-openconnect 的状态页。ZXSEC_STATS=1 可关。 */
-#define ZXSEC_STATS_PATH      "/var/run/openconnect-zxsec.stats"
+ * rpcd 插件读这个文件给 luci-app-openconnect 的状态页。ZXSEC_STATS=1 可关。
+ * 多实例：proto 脚本 export INTERFACE=<接口名>，路径带接口名区分各连接；
+ * 没有 INTERFACE（调试直跑）时落到全局文件。 */
 #define ZXSEC_STATS_PERIOD_MS 1000
+
+static const char *zxsec_stats_path(void)
+{
+	static char path[104];
+	static int resolved;
+
+	if (!resolved) {
+		const char *ifc = getenv("INTERFACE");
+		size_t n = ifc ? strlen(ifc) : 0;
+
+		resolved = 1;
+		if (ifc && n > 0 && n < 32 && !strpbrk(ifc, "/\\ ."))
+			snprintf(path, sizeof(path),
+				 "/var/run/openconnect-zxsec-%s.stats", ifc);
+		else
+			snprintf(path, sizeof(path),
+				 "/var/run/openconnect-zxsec.stats");
+	}
+	return path;
+}
 
 /* CSTP/TCP：记录上限 16K 明文，但 TCP 一次 read 可能带回多条记录 */
 #define CSTP_MAX_PLAIN 16384
@@ -184,7 +205,8 @@ static void zxsec_stats_maybe_dump(void)
 	struct zxsec_glue *g = &g_zx;
 	unsigned long d_seal = 0, d_open = 0, d_bat = 0;
 	unsigned long t_seal = 0, t_open = 0, t_bat = 0;
-	char tmp[64];
+	char tmp[120];
+	const char *stats_path;
 	FILE *f;
 	long long now;
 
@@ -203,7 +225,8 @@ static void zxsec_stats_maybe_dump(void)
 	if (g->tls_rl)
 		zxsec_rl_stats(g->tls_rl, &t_seal, &t_open, &t_bat);
 
-	snprintf(tmp, sizeof(tmp), ZXSEC_STATS_PATH ".tmp");
+	stats_path = zxsec_stats_path();
+	snprintf(tmp, sizeof(tmp), "%s.tmp", stats_path);
 	f = fopen(tmp, "we");
 	if (!f)
 		return;
@@ -231,7 +254,7 @@ static void zxsec_stats_maybe_dump(void)
 		g->st_cstp_rx_pkts, g->st_cstp_rx_bytes,
 		d_seal, d_open, d_bat, t_seal, t_open, t_bat);
 	fclose(f);
-	rename(tmp, ZXSEC_STATS_PATH);
+	rename(tmp, stats_path);
 }
 
 int zxsec_glue_available(void)

@@ -1,13 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # rpcd ubus backend for luci-app-openconnect
+# 多实例：每个 proto=openconnect 的 netifd 接口 = 一条客户端连接，
+# 遥测文件按接口区分：/var/run/openconnect-zxsec-<接口名>.stats
 
 if [ "$1" = "list" ]; then
 	cat <<'EOF'
 {
 	"status": {},
 	"logs": { "lines": 120 },
-	"action": { "name": "str" },
+	"action": { "name": "str", "interface": "str" },
 	"getCertificates": { "interface": "str" },
 	"setCertificates": {
 		"interface": "str",
@@ -22,19 +24,25 @@ fi
 
 . /usr/share/libubox/jshn.sh
 
-STATS="/var/run/openconnect-zxsec.stats"
 NPU_TUN="$(ls /sys/bus/platform/devices/*.ethernet/npu_tun 2>/dev/null | head -n 1)"
 
-# 第一个 proto=openconnect 的 netifd 接口名
-openconnect_ifc() {
+# 所有 proto=openconnect 的 netifd 接口名
+openconnect_ifcs() {
 	uci -q show network 2>/dev/null \
-		| sed -n "s/^network\.\([^.=]*\)\.proto='openconnect'$/\1/p" \
-		| head -n 1
+		| sed -n "s/^network\.\([^.=]*\)\.proto='openconnect'$/\1/p"
 }
 
-stats_get() { # <key>
-	[ -f "$STATS" ] || return 1
-	sed -n "s/^$1=//p" "$STATS" 2>/dev/null | head -n 1
+stats_path_for() { # <接口名>：有接口专属文件用之，否则退回全局（旧版兼容）
+	if [ -n "$1" ] && [ -f "/var/run/openconnect-zxsec-$1.stats" ]; then
+		echo "/var/run/openconnect-zxsec-$1.stats"
+	else
+		echo "/var/run/openconnect-zxsec.stats"
+	fi
+}
+
+stats_get() { # <file> <key>
+	[ -f "$1" ] || return 1
+	sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
 }
 
 jnum() { # <key> <value>: 数字进 int，其余进 string
@@ -44,49 +52,61 @@ jnum() { # <key> <value>: 数字进 int，其余进 string
 	esac
 }
 
-cmd_status() {
-	json_init
+# 单个接口的遥测段。调用方已 json_add_object。
+emit_iface_status() {
+	local ifc="$1"
+	local s up tunnel_ip uptime_s stats_file k
 
-	local ifc="$(openconnect_ifc)"
-	json_add_string interface "${ifc:-}"
+	json_add_string interface "$ifc"
 
-	local up=0 tunnel_ip="" uptime_s=""
-	if [ -n "$ifc" ]; then
-		local s="$(ubus call network.interface."$ifc" status 2>/dev/null)"
-		if [ -n "$s" ]; then
-			up="$(jsonfilter -s "$s" -e '@.up' 2>/dev/null)"
-			up="${up:-0}"
-			tunnel_ip="$(jsonfilter -s "$s" -e '@["ipv4-address"][0].address' 2>/dev/null)"
-			uptime_s="$(jsonfilter -s "$s" -e '@.uptime' 2>/dev/null)"
-		fi
+	up=0; tunnel_ip=""; uptime_s=""
+	s="$(ubus call network.interface."$ifc" status 2>/dev/null)"
+	if [ -n "$s" ]; then
+		up="$(jsonfilter -s "$s" -e '@.up' 2>/dev/null)"
+		up="${up:-0}"
+		tunnel_ip="$(jsonfilter -s "$s" -e '@["ipv4-address"][0].address' 2>/dev/null)"
+		uptime_s="$(jsonfilter -s "$s" -e '@.uptime' 2>/dev/null)"
 	fi
 	jnum up "$up"
 	json_add_string tunnel_ip "${tunnel_ip:-}"
 	jnum uptime_s "${uptime_s:-0}"
 
-	# 进程存在性（proto script 用 wrapper 拉起 /usr/sbin/openconnect）
-	local procs="$(pgrep -f 'usr/sbin/openconnect' 2>/dev/null | wc -l)"
+	# 该接口自己的 openconnect 进程（命令行带 -i vpn-<接口名>）
+	local procs="$(pgrep -f "openconnect.*vpn-$ifc( |\$)" 2>/dev/null | wc -l)"
 	jnum procs "$procs"
 
-	# ZXSEC 硬件与会话
 	if [ -e /dev/zx279133-sec ]; then
 		json_add_boolean zxsec_dev 1
 	else
 		json_add_boolean zxsec_dev 0
 	fi
-	if [ -f "$STATS" ]; then
+
+	stats_file="$(stats_path_for "$ifc")"
+	if [ -f "$stats_file" ]; then
 		json_add_boolean zxsec_active 1
 		for k in seq uptime_ms dtls_tx_pkts dtls_tx_bytes dtls_rx_pkts dtls_rx_bytes \
 		         cstp_tx_pkts cstp_tx_bytes cstp_rx_pkts cstp_rx_bytes \
 		         dtls_seal_ops dtls_open_ops dtls_batches \
 		         cstp_seal_ops cstp_open_ops cstp_batches; do
-			jnum "$k" "$(stats_get "$k")"
+			jnum "$k" "$(stats_get "$stats_file" "$k")"
 		done
 	else
 		json_add_boolean zxsec_active 0
 	fi
+}
 
-	# NPU tun 直灌（只读展示）
+cmd_status() {
+	json_init
+
+	json_add_array interfaces
+	for ifc in $(openconnect_ifcs); do
+		json_add_object
+		emit_iface_status "$ifc"
+		json_close_object
+	done
+	json_close_array
+
+	# NPU tun 直灌（全局，只读展示）
 	if [ -n "$NPU_TUN" ] && [ -f "$NPU_TUN" ]; then
 		json_add_string npu_tun "$(cat "$NPU_TUN" 2>/dev/null | head -c 600)"
 	else
@@ -102,6 +122,49 @@ cmd_logs() {
 	case "$lines" in *[!0-9]*) lines=120 ;; esac
 	json_init
 	json_add_string logs "$(logread 2>/dev/null | grep -i openconnect | tail -n "$lines")"
+	json_dump
+	echo ""
+}
+
+cmd_action() {
+	local name="$1"
+	local ifc="$2"
+
+	if [ -z "$ifc" ] || ! openconnect_ifcs | grep -qx -- "$ifc"; then
+		ifc="$(openconnect_ifcs | head -n 1)"
+	fi
+
+	case "$name" in
+		restart)
+			[ -n "$ifc" ] || return 1
+			ifdown "$ifc"; sleep 1; ifup "$ifc"
+			;;
+		up)
+			[ -n "$ifc" ] || return 1
+			ifup "$ifc"
+			;;
+		down)
+			[ -n "$ifc" ] || return 1
+			ifdown "$ifc"
+			;;
+		reset_stats)
+			if [ -n "$ifc" ]; then
+				rm -f "/var/run/openconnect-zxsec-$ifc.stats" \
+				      "/var/run/openconnect-zxsec-$ifc.stats.tmp" \
+				      "/var/run/openconnect-zxsec.stats" \
+				      "/var/run/openconnect-zxsec.stats.tmp"
+			else
+				rm -f /var/run/openconnect-zxsec*.stats /var/run/openconnect-zxsec*.stats.tmp 2>/dev/null
+			fi
+			;;
+		*)
+			return 1
+			;;
+	esac
+
+	json_init
+	json_add_boolean ok 1
+	json_add_string interface "${ifc:-}"
 	json_dump
 	echo ""
 }
@@ -142,13 +205,12 @@ cmd_get_certificates() {
 	json_dump; echo ""
 }
 
-# write_pem <path> <content-from-stdin>：空内容删除文件，非空写入（保证结尾换行）
+# write_pem <path>：从 stdin 读内容；空内容删除文件，非空写入（保证结尾换行）
 cert_write_pem() {
 	local path="$1"
 	local tmp="${path}.tmp.$$"
 
 	if cat > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
-		# 补结尾换行
 		[ "$(tail -c 1 "$tmp" | wc -l)" = "1" ] || echo "" >> "$tmp"
 		mv "$tmp" "$path"
 	else
@@ -182,46 +244,20 @@ cmd_set_certificates() { # <interface>，三份 PEM 从已 json_load 的 stdin �
 	json_dump; echo ""
 }
 
-cmd_action() {
-	local name="$1"
-	local ifc="$(openconnect_ifc)"
-	case "$name" in
-		restart)
-			[ -n "$ifc" ] || return 1
-			ifdown "$ifc"
-			sleep 1
-			ifup "$ifc"
-			;;
-		up)
-			[ -n "$ifc" ] || return 1
-			ifup "$ifc"
-			;;
-		down)
-			[ -n "$ifc" ] || return 1
-			ifdown "$ifc"
-			;;
-		reset_stats)
-			rm -f "$STATS" "$STATS.tmp"
-			;;
-		*)
-			return 1
-			;;
-	esac
-	json_init
-	json_add_boolean ok 1
-	json_dump
-	echo ""
-}
-
 case "$2" in
-	status) cmd_status ;;
-	logs)   cmd_logs "$3" ;;
+	status)
+		cmd_status
+		;;
+	logs)
+		cmd_logs "$3"
+		;;
 	action)
 		rpc_in="$(cat 2>/dev/null)"
 		json_load "$rpc_in" 2>/dev/null || true
 		json_get_var act name 2>/dev/null || act=""
+		json_get_var rpc_ifc interface 2>/dev/null || rpc_ifc=""
 		json_cleanup 2>/dev/null || true
-		cmd_action "$act"
+		cmd_action "$act" "$rpc_ifc"
 		;;
 	getCertificates)
 		rpc_in="$(cat 2>/dev/null)"
