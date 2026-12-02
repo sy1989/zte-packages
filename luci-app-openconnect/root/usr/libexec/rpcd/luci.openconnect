@@ -1,0 +1,242 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# rpcd ubus backend for luci-app-openconnect
+
+if [ "$1" = "list" ]; then
+	cat <<'EOF'
+{
+	"status": {},
+	"logs": { "lines": 120 },
+	"action": { "name": "str" },
+	"getCertificates": { "interface": "str" },
+	"setCertificates": {
+		"interface": "str",
+		"user_certificate": "str",
+		"user_privatekey": "str",
+		"ca_certificate": "str"
+	}
+}
+EOF
+	exit 0
+fi
+
+. /usr/share/libubox/jshn.sh
+
+STATS="/var/run/openconnect-zxsec.stats"
+NPU_TUN="$(ls /sys/bus/platform/devices/*.ethernet/npu_tun 2>/dev/null | head -n 1)"
+
+# 第一个 proto=openconnect 的 netifd 接口名
+openconnect_ifc() {
+	uci -q show network 2>/dev/null \
+		| sed -n "s/^network\.\([^.=]*\)\.proto='openconnect'$/\1/p" \
+		| head -n 1
+}
+
+stats_get() { # <key>
+	[ -f "$STATS" ] || return 1
+	sed -n "s/^$1=//p" "$STATS" 2>/dev/null | head -n 1
+}
+
+jnum() { # <key> <value>: 数字进 int，其余进 string
+	case "$2" in
+		''|*[!0-9]*) json_add_string "$1" "$2" ;;
+		*)           json_add_int "$1" "$2" ;;
+	esac
+}
+
+cmd_status() {
+	json_init
+
+	local ifc="$(openconnect_ifc)"
+	json_add_string interface "${ifc:-}"
+
+	local up=0 tunnel_ip="" uptime_s=""
+	if [ -n "$ifc" ]; then
+		local s="$(ubus call network.interface."$ifc" status 2>/dev/null)"
+		if [ -n "$s" ]; then
+			up="$(jsonfilter -s "$s" -e '@.up' 2>/dev/null)"
+			up="${up:-0}"
+			tunnel_ip="$(jsonfilter -s "$s" -e '@["ipv4-address"][0].address' 2>/dev/null)"
+			uptime_s="$(jsonfilter -s "$s" -e '@.uptime' 2>/dev/null)"
+		fi
+	fi
+	jnum up "$up"
+	json_add_string tunnel_ip "${tunnel_ip:-}"
+	jnum uptime_s "${uptime_s:-0}"
+
+	# 进程存在性（proto script 用 wrapper 拉起 /usr/sbin/openconnect）
+	local procs="$(pgrep -f 'usr/sbin/openconnect' 2>/dev/null | wc -l)"
+	jnum procs "$procs"
+
+	# ZXSEC 硬件与会话
+	if [ -e /dev/zx279133-sec ]; then
+		json_add_boolean zxsec_dev 1
+	else
+		json_add_boolean zxsec_dev 0
+	fi
+	if [ -f "$STATS" ]; then
+		json_add_boolean zxsec_active 1
+		for k in seq uptime_ms dtls_tx_pkts dtls_tx_bytes dtls_rx_pkts dtls_rx_bytes \
+		         cstp_tx_pkts cstp_tx_bytes cstp_rx_pkts cstp_rx_bytes \
+		         dtls_seal_ops dtls_open_ops dtls_batches \
+		         cstp_seal_ops cstp_open_ops cstp_batches; do
+			jnum "$k" "$(stats_get "$k")"
+		done
+	else
+		json_add_boolean zxsec_active 0
+	fi
+
+	# NPU tun 直灌（只读展示）
+	if [ -n "$NPU_TUN" ] && [ -f "$NPU_TUN" ]; then
+		json_add_string npu_tun "$(cat "$NPU_TUN" 2>/dev/null | head -c 600)"
+	else
+		json_add_string npu_tun ""
+	fi
+
+	json_dump
+	echo ""
+}
+
+cmd_logs() {
+	local lines="${1:-120}"
+	case "$lines" in *[!0-9]*) lines=120 ;; esac
+	json_init
+	json_add_string logs "$(logread 2>/dev/null | grep -i openconnect | tail -n "$lines")"
+	json_dump
+	echo ""
+}
+
+# ---- 证书读写：/etc/openconnect/{user-cert,user-key,ca}-vpn-<接口名>.pem ----
+# 与 openconnect/files/openconnect.sh 的 proto_openconnect_setup 路径保持一致。
+
+CERT_DIR="/etc/openconnect"
+
+cert_safe_ifc() { # 接口名只允许字母数字下划线点和短横线，防路径注入
+	case "$1" in
+		*[!A-Za-z0-9_.-]*|"") return 1 ;;
+		*) return 0 ;;
+	esac
+}
+
+cert_read_pem() { # <path>：不存在输出空串
+	if [ -s "$1" ]; then
+		cat "$1"
+	else
+		echo ""
+	fi
+}
+
+cmd_get_certificates() {
+	local interface="$1"
+	json_init
+
+	if ! cert_safe_ifc "$interface"; then
+		json_add_string error "invalid interface"
+		json_dump; echo ""
+		return
+	fi
+
+	json_add_string user_certificate   "$(cert_read_pem "$CERT_DIR/user-cert-vpn-$interface.pem")"
+	json_add_string user_privatekey    "$(cert_read_pem "$CERT_DIR/user-key-vpn-$interface.pem")"
+	json_add_string ca_certificate     "$(cert_read_pem "$CERT_DIR/ca-vpn-$interface.pem")"
+	json_dump; echo ""
+}
+
+# write_pem <path> <content-from-stdin>：空内容删除文件，非空写入（保证结尾换行）
+cert_write_pem() {
+	local path="$1"
+	local tmp="${path}.tmp.$$"
+
+	if cat > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+		# 补结尾换行
+		[ "$(tail -c 1 "$tmp" | wc -l)" = "1" ] || echo "" >> "$tmp"
+		mv "$tmp" "$path"
+	else
+		rm -f "$tmp"
+		rm -f "$path"
+	fi
+}
+
+cmd_set_certificates() { # <interface>，三份 PEM 从已 json_load 的 stdin 字段取
+	local interface="$1"
+	local uc uk ca
+
+	if ! cert_safe_ifc "$interface"; then
+		json_init
+		json_add_string error "invalid interface"
+		json_dump; echo ""
+		return
+	fi
+
+	json_get_var uc user_certificate 2>/dev/null || uc=""
+	json_get_var uk user_privatekey 2>/dev/null || uk=""
+	json_get_var ca ca_certificate  2>/dev/null || ca=""
+
+	mkdir -p "$CERT_DIR"
+	printf '%s' "$uc" | cert_write_pem "$CERT_DIR/user-cert-vpn-$interface.pem"
+	printf '%s' "$uk" | cert_write_pem "$CERT_DIR/user-key-vpn-$interface.pem"
+	printf '%s' "$ca" | cert_write_pem "$CERT_DIR/ca-vpn-$interface.pem"
+
+	json_init
+	json_add_boolean ok 1
+	json_dump; echo ""
+}
+
+cmd_action() {
+	local name="$1"
+	local ifc="$(openconnect_ifc)"
+	case "$name" in
+		restart)
+			[ -n "$ifc" ] || return 1
+			ifdown "$ifc"
+			sleep 1
+			ifup "$ifc"
+			;;
+		up)
+			[ -n "$ifc" ] || return 1
+			ifup "$ifc"
+			;;
+		down)
+			[ -n "$ifc" ] || return 1
+			ifdown "$ifc"
+			;;
+		reset_stats)
+			rm -f "$STATS" "$STATS.tmp"
+			;;
+		*)
+			return 1
+			;;
+	esac
+	json_init
+	json_add_boolean ok 1
+	json_dump
+	echo ""
+}
+
+case "$2" in
+	status) cmd_status ;;
+	logs)   cmd_logs "$3" ;;
+	action)
+		rpc_in="$(cat 2>/dev/null)"
+		json_load "$rpc_in" 2>/dev/null || true
+		json_get_var act name 2>/dev/null || act=""
+		json_cleanup 2>/dev/null || true
+		cmd_action "$act"
+		;;
+	getCertificates)
+		rpc_in="$(cat 2>/dev/null)"
+		json_load "$rpc_in" 2>/dev/null || true
+		json_get_var rpc_ifc interface 2>/dev/null || rpc_ifc=""
+		json_cleanup 2>/dev/null || true
+		cmd_get_certificates "$rpc_ifc"
+		;;
+	setCertificates)
+		rpc_in="$(cat 2>/dev/null)"
+		json_load "$rpc_in" 2>/dev/null || true
+		json_get_var rpc_ifc interface 2>/dev/null || rpc_ifc=""
+		cmd_set_certificates "$rpc_ifc"
+		json_cleanup 2>/dev/null || true
+		;;
+	*) exit 1 ;;
+esac
+exit 0

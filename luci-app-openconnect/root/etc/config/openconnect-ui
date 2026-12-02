@@ -1,0 +1,5 @@
+package openconnect-ui
+
+config settings 'settings'
+	option poll_interval '5'
+	option show_npu_tun '1'

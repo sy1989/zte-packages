@@ -1,0 +1,13 @@
+#!/bin/sh
+# 首次安装：建一个不自动启动的 openconnect 接口骨架，LuCI 页面里填好参数再启用。
+# 已存在的配置不动。
+
+[ "$(uci -q get network.vpn0.proto)" = "openconnect" ] && exit 0
+
+uci -q set network.vpn0=interface
+uci -q set network.vpn0.proto='openconnect'
+uci -q set network.vpn0.server=''
+uci -q set network.vpn0.auto='0'
+uci -q commit network
+
+exit 0

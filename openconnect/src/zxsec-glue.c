@@ -20,9 +20,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef OPENCONNECT_OPENSSL
@@ -61,6 +63,11 @@ extern int oc_zxsec_gnutls_get_seq(void *session, uint64_t *read_seq,
 #define ZXSEC_GLUE_BUSY_RETRIES  4
 #define ZXSEC_GLUE_BUSY_USLEEP   2000
 #define RX_BUF   1700          /* > MTU；DTLS 数据报上限 */
+
+/* LuCI 遥测导出：每秒把方向计数与记录层统计写到 /var/run（tmp+rename 原子替换）。
+ * rpcd 插件读这个文件给 luci-app-openconnect 的状态页。ZXSEC_STATS=1 可关。 */
+#define ZXSEC_STATS_PATH      "/var/run/openconnect-zxsec.stats"
+#define ZXSEC_STATS_PERIOD_MS 1000
 
 /* CSTP/TCP：记录上限 16K 明文，但 TCP 一次 read 可能带回多条记录 */
 #define CSTP_MAX_PLAIN 16384
@@ -146,9 +153,86 @@ struct zxsec_glue {
 	uint8_t types[RX_RECS];
 	int cached;                        /* 当前缓存里待取的记录数 */
 	int cached_off;
+
+	/* LuCI 遥测：方向级调用/字节计数（read/write 入口边界，主循环单线程）。
+	 * pkts 语义：DTLS = 数据报数（准）；CSTP = 读/写调用数（近似包数）。 */
+	unsigned long long st_dtls_tx_pkts, st_dtls_tx_bytes;
+	unsigned long long st_dtls_rx_pkts, st_dtls_rx_bytes;
+	unsigned long long st_cstp_tx_pkts, st_cstp_tx_bytes;
+	unsigned long long st_cstp_rx_pkts, st_cstp_rx_bytes;
+	long long st_last_ms;              /* 上次 dump 的 CLOCK_MONOTONIC ms */
+	long long st_boot_ms;              /* 统计起点（首次 dump 时确定） */
+	int st_seq;                        /* dump 序号 */
 };
 
 static struct zxsec_glue g_zx;
+
+/* ---------------- LuCI 遥测导出 ---------------- */
+
+static long long zxsec_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 每 1000ms 一次。调用点在主循环阻塞/等待入口：单次开销一次 clock_gettime
+ * 加整数比较，到点才做一次小文件写（tmp+rename，rpcd 读不到半截内容）。 */
+static void zxsec_stats_maybe_dump(void)
+{
+	struct zxsec_glue *g = &g_zx;
+	unsigned long d_seal = 0, d_open = 0, d_bat = 0;
+	unsigned long t_seal = 0, t_open = 0, t_bat = 0;
+	char tmp[64];
+	FILE *f;
+	long long now;
+
+	if (getenv("ZXSEC_STATS") && getenv("ZXSEC_STATS")[0] == '0')
+		return;
+
+	now = zxsec_now_ms();
+	if (now - g->st_last_ms < ZXSEC_STATS_PERIOD_MS)
+		return;
+	if (!g->st_boot_ms)
+		g->st_boot_ms = now;
+	g->st_last_ms = now;
+
+	if (g->rl)
+		zxsec_rl_stats(g->rl, &d_seal, &d_open, &d_bat);
+	if (g->tls_rl)
+		zxsec_rl_stats(g->tls_rl, &t_seal, &t_open, &t_bat);
+
+	snprintf(tmp, sizeof(tmp), ZXSEC_STATS_PATH ".tmp");
+	f = fopen(tmp, "we");
+	if (!f)
+		return;
+	fprintf(f,
+		"seq=%d\n"
+		"uptime_ms=%lld\n"
+		"dtls_tx_pkts=%llu\n"
+		"dtls_tx_bytes=%llu\n"
+		"dtls_rx_pkts=%llu\n"
+		"dtls_rx_bytes=%llu\n"
+		"cstp_tx_pkts=%llu\n"
+		"cstp_tx_bytes=%llu\n"
+		"cstp_rx_pkts=%llu\n"
+		"cstp_rx_bytes=%llu\n"
+		"dtls_seal_ops=%lu\n"
+		"dtls_open_ops=%lu\n"
+		"dtls_batches=%lu\n"
+		"cstp_seal_ops=%lu\n"
+		"cstp_open_ops=%lu\n"
+		"cstp_batches=%lu\n",
+		++g->st_seq, now - g->st_boot_ms,
+		g->st_dtls_tx_pkts, g->st_dtls_tx_bytes,
+		g->st_dtls_rx_pkts, g->st_dtls_rx_bytes,
+		g->st_cstp_tx_pkts, g->st_cstp_tx_bytes,
+		g->st_cstp_rx_pkts, g->st_cstp_rx_bytes,
+		d_seal, d_open, d_bat, t_seal, t_open, t_bat);
+	fclose(f);
+	rename(tmp, ZXSEC_STATS_PATH);
+}
 
 int zxsec_glue_available(void)
 {
@@ -570,6 +654,8 @@ int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 		/* 明文 = 1B AC_PKT 类型 + payload，直接还原原版格式 */
 		memcpy(buf, g->plain[i].iov_base, g->plain_len[i]);
 		g->cached_off++;
+		g->st_dtls_rx_pkts++;
+		g->st_dtls_rx_bytes += (unsigned long long)g->plain_len[i];
 		return g->plain_len[i];
 	}
 }
@@ -616,6 +702,8 @@ int zxsec_dtls_write(struct openconnect_info *vpninfo, void *buf, int len)
 		}
 		return -EIO;
 	}
+	g->st_dtls_tx_pkts++;
+	g->st_dtls_tx_bytes += (unsigned long long)len;
 	return len;
 }
 
@@ -624,6 +712,7 @@ int zxsec_dtls_write_wait(struct openconnect_info *vpninfo, void *buf, int len)
 {
 	int r = zxsec_dtls_write(vpninfo, buf, len);
 
+	zxsec_stats_maybe_dump();
 	while (r == 0) {
 		struct pollfd pfd = { .fd = vpninfo->dtls_fd,
 				      .events = POLLOUT, .revents = 0 };
@@ -645,6 +734,7 @@ int zxsec_dtls_read_wait(struct openconnect_info *vpninfo, void *buf, int len,
 	struct timeval start, now;
 	unsigned elapsed = 0;
 
+	zxsec_stats_maybe_dump();
 	gettimeofday(&start, NULL);
 	for (;;) {
 		int r = zxsec_dtls_read(vpninfo, buf, len);
@@ -1047,6 +1137,8 @@ have_plain:
 		g->tls_pl_pos[i] += n;
 		if (g->tls_pl_pos[i] >= g->tls_pl_len[i])
 			g->tls_pl_idx++;
+		g->st_cstp_rx_pkts++;
+		g->st_cstp_rx_bytes += (unsigned long long)n;
 		return (int)n;
 	}
 
@@ -1269,6 +1361,8 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 		}
 		if (g->tls_tx_batch) {		/* 这一批就覆盖了整个调用 */
 			cstp_tx_reset();
+			g->st_cstp_tx_pkts++;
+			g->st_cstp_tx_bytes += (unsigned long long)len;
 			return len;
 		}
 		done = g->tls_tx_done;
@@ -1347,6 +1441,8 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 			return -EAGAIN;
 		if (g->tls_tx_batch) {
 			cstp_tx_reset();
+			g->st_cstp_tx_pkts++;
+			g->st_cstp_tx_bytes += (unsigned long long)len;
 			return len;
 		}
 		done = g->tls_tx_done;
@@ -1354,6 +1450,8 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 	}
 
 	cstp_tx_reset();
+	g->st_cstp_tx_pkts++;
+	g->st_cstp_tx_bytes += (unsigned long long)len;
 	return len;
 }
 
@@ -1382,6 +1480,7 @@ int zxsec_cstp_read_wait(struct openconnect_info *vpninfo, void *buf, int maxlen
 {
 	int r;
 
+	zxsec_stats_maybe_dump();
 	while ((r = zxsec_cstp_read(vpninfo, buf, maxlen)) == -EAGAIN)
 		if (cstp_wait_fd(vpninfo->ssl_fd, POLLIN))
 			return -EIO;
@@ -1392,6 +1491,7 @@ int zxsec_cstp_write_wait(struct openconnect_info *vpninfo, void *buf, int len)
 {
 	int r;
 
+	zxsec_stats_maybe_dump();
 	while ((r = zxsec_cstp_write(vpninfo, buf, len)) == -EAGAIN)
 		if (cstp_wait_fd(vpninfo->ssl_fd, POLLOUT))
 			return -EIO;

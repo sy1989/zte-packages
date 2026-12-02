@@ -1,0 +1,18 @@
+{
+	"luci-app-openconnect": {
+		"description": "Grant access to OpenConnect VPN status, ZXSEC telemetry and control",
+		"read": {
+			"ubus": {
+				"luci.openconnect": [ "status", "logs", "getCertificates" ],
+				"network.interface": [ "status" ]
+			},
+			"uci": [ "network", "openconnect-ui" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.openconnect": [ "action", "setCertificates" ]
+			},
+			"uci": [ "network", "openconnect-ui" ]
+		}
+	}
+}

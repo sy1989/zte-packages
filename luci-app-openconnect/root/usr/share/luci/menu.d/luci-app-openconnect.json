@@ -1,0 +1,14 @@
+{
+	"admin/services/openconnect": {
+		"title": "OpenConnect VPN",
+		"order": 57,
+		"action": {
+			"type": "view",
+			"path": "openconnect/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-openconnect" ],
+			"uci": { "network": true }
+		}
+	}
+}
