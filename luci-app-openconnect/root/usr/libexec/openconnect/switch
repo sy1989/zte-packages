@@ -1,0 +1,364 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Server switching helper for luci-app-openconnect.
+# Ported from the standalone luci-app-myvpns apply helper.
+#
+# Config: /etc/config/openconnect-ui, sections of type 'vpn':
+#   config vpn '<network-interface-name>'
+#       option enable '1'
+#       list   servernames 'vpn.example.com'
+#       option servername_selected 'vpn.example.com'
+#
+# Effective connection URL lives in network.<section>.uri; this helper keeps
+# uri/auto in sync and only restarts an interface when the URL actually changes.
+
+set -u
+
+ACTION="${1:-}"
+SECTION="${2:-}"
+SELECTED_VALUE="${3:-}"
+ENABLE_VALUE="${4:-}"
+OLD_SELECTED="${5:-${3:-}}"
+
+CFG_PKG="openconnect-ui"
+
+die() {
+	log "error: $*"
+	echo "$*" >&2
+	exit 1
+}
+
+log() {
+	logger -t openconnect-switch "$*" 2>/dev/null || true
+}
+
+valid_section() {
+	case "$1" in
+		""|*[!A-Za-z0-9_]*)
+			return 1
+			;;
+	esac
+
+	return 0
+}
+
+section_exists() {
+	uci -q get "$CFG_PKG.$SECTION" >/dev/null 2>&1
+}
+
+is_enabled() {
+	[ "$(uci -q get "$CFG_PKG.$SECTION.enable")" = "1" ]
+}
+
+selected_changed() {
+	[ "$(uci -q get "$CFG_PKG.$SECTION.servername_selected")" != "$OLD_SELECTED" ]
+}
+
+selected_uri() {
+	selected="$1"
+
+	case "$selected" in
+		http://*|https://*)
+			printf '%s\n' "$selected"
+			;;
+		"")
+			printf '\n'
+			;;
+		*)
+			printf 'https://%s\n' "$selected"
+			;;
+	esac
+}
+
+sync_network() {
+	if ! uci -q get "network.$SECTION" >/dev/null 2>&1; then
+		die "network.$SECTION section not found"
+	fi
+
+	uri="$(selected_uri "$SELECTED_VALUE")"
+
+	if [ -n "$uri" ]; then
+		uci set "network.$SECTION.uri=$uri"
+	else
+		uci -q delete "network.$SECTION.uri"
+	fi
+
+	if [ "$ENABLE_VALUE" = "1" ]; then
+		uci set "network.$SECTION.auto=1"
+	else
+		uci set "network.$SECTION.auto=0"
+	fi
+
+	uci commit network
+	log "synced network.$SECTION uri=$uri auto=$(uci -q get "network.$SECTION.auto")"
+}
+
+sync_network_no_commit() {
+	if ! uci -q get "network.$SECTION" >/dev/null 2>&1; then
+		die "network.$SECTION section not found"
+	fi
+
+	uri="$(selected_uri "$SELECTED_VALUE")"
+
+	if [ -n "$uri" ]; then
+		uci set "network.$SECTION.uri=$uri"
+	else
+		uci -q delete "network.$SECTION.uri"
+	fi
+
+	if [ "$ENABLE_VALUE" = "1" ]; then
+		uci set "network.$SECTION.auto=1"
+	else
+		uci set "network.$SECTION.auto=0"
+	fi
+
+	log "staged network.$SECTION uri=$uri auto=$ENABLE_VALUE"
+}
+
+stop_vpn() {
+	if command -v ifdown >/dev/null 2>&1; then
+		log "ifdown $SECTION"
+		ifdown "$SECTION"
+		return $?
+	fi
+
+	die "ifdown command not found"
+}
+
+restart_vpn() {
+	if command -v ifdown >/dev/null 2>&1 && command -v ifup >/dev/null 2>&1; then
+		log "restart $SECTION"
+		ifdown "$SECTION" >/dev/null 2>&1 || true
+		ifup "$SECTION"
+		return $?
+	fi
+
+	die "ifdown/ifup commands not found"
+}
+
+start_vpn() {
+	if command -v ifup >/dev/null 2>&1; then
+		log "ifup $SECTION"
+		ifup "$SECTION"
+		return $?
+	fi
+
+	die "ifup command not found"
+}
+
+ensure_vpn_up() {
+	if interface_is_up "$SECTION"; then
+		log "network.$SECTION already up"
+		return 0
+	fi
+
+	start_vpn
+}
+
+interface_is_up() {
+	check_section="$1"
+
+	command -v ifstatus >/dev/null 2>&1 &&
+		ifstatus "$check_section" 2>/dev/null | grep -q '"up":[[:space:]]*true'
+}
+
+network_auto_value() {
+	check_section="$1"
+	auto_value="$(uci -q get "network.$check_section.auto")"
+
+	if [ -n "$auto_value" ]; then
+		printf '%s\n' "$auto_value"
+	else
+		printf '%s\n' 1
+	fi
+}
+
+apply_row() {
+	sync_network
+
+	if [ "$ENABLE_VALUE" != "1" ]; then
+		stop_vpn
+		return $?
+	fi
+
+	if [ "$SELECTED_VALUE" != "$OLD_SELECTED" ]; then
+		restart_vpn
+		return $?
+	fi
+
+	ensure_vpn_up
+}
+
+apply_current_section() {
+	SECTION="$1"
+	valid_section "$SECTION" || return 0
+
+	SELECTED_VALUE="$(uci -q get "$CFG_PKG.$SECTION.servername_selected")"
+	ENABLE_VALUE="$(uci -q get "$CFG_PKG.$SECTION.enable")"
+	old_uri="$(uci -q get "network.$SECTION.uri")"
+
+	sync_network
+
+	if [ "$ENABLE_VALUE" != "1" ]; then
+		stop_vpn
+		return $?
+	fi
+
+	new_uri="$(selected_uri "$SELECTED_VALUE")"
+
+	if [ "$old_uri" != "$new_uri" ]; then
+		restart_vpn
+	else
+		ensure_vpn_up
+	fi
+}
+
+sync_current_section_network() {
+	SECTION="$1"
+	valid_section "$SECTION" || return 0
+
+	SELECTED_VALUE="$(uci -q get "$CFG_PKG.$SECTION.servername_selected")"
+	ENABLE_VALUE="$(uci -q get "$CFG_PKG.$SECTION.enable")"
+	sync_network_no_commit
+}
+
+plan_current_section_action() {
+	SECTION="$1"
+	valid_section "$SECTION" || return 0
+
+	SELECTED_VALUE="$(uci -q get "$CFG_PKG.$SECTION.servername_selected")"
+	ENABLE_VALUE="$(uci -q get "$CFG_PKG.$SECTION.enable")"
+	old_uri="$2"
+	old_auto="$3"
+	was_up="$4"
+	new_uri="$(selected_uri "$SELECTED_VALUE")"
+	want_auto=0
+
+	if [ "$ENABLE_VALUE" = "1" ]; then
+		want_auto=1
+	fi
+
+	if [ "$ENABLE_VALUE" != "1" ]; then
+		if [ "$was_up" = "1" ]; then
+			printf '%s\n' stop
+		else
+			printf '%s\n' noop
+		fi
+	elif [ "$old_uri" != "$new_uri" ]; then
+		printf '%s\n' restart
+	elif [ "$old_auto" = "$want_auto" ] && [ "$was_up" = "1" ]; then
+		printf '%s\n' noop
+	else
+		printf '%s\n' ensure-up
+	fi
+}
+
+run_planned_action() {
+	SECTION="$1"
+	action="$2"
+
+	case "$action" in
+		stop)
+			stop_vpn
+			;;
+		restart)
+			restart_vpn
+			;;
+		ensure-up)
+			ensure_vpn_up
+			;;
+		noop)
+			log "network.$SECTION already matches requested state"
+			;;
+	esac
+}
+
+apply_all() {
+	sections="$(uci -q show "$CFG_PKG" | sed -n "s/^$CFG_PKG\\.\\([A-Za-z0-9_][A-Za-z0-9_]*\\)=.*/\\1/p")"
+	plan_file="/tmp/openconnect-switch.apply.$$"
+	: > "$plan_file"
+
+	for section in $sections; do
+		old_uri="$(uci -q get "network.$section.uri")"
+		old_auto="$(network_auto_value "$section")"
+		was_up="$(interface_is_up "$section" && printf 1 || printf 0)"
+		action="$(plan_current_section_action "$section" "$old_uri" "$old_auto" "$was_up")"
+		printf '%s %s\n' "$section" "$action" >> "$plan_file"
+		sync_current_section_network "$section"
+	done
+
+	uci commit network
+	log "committed all network changes"
+
+	while read section action; do
+		[ -n "$section" ] || continue
+		run_planned_action "$section" "$action"
+	done < "$plan_file"
+
+	rm -f "$plan_file"
+}
+
+case "$ACTION" in
+	apply-all)
+		log "action=apply-all"
+		apply_all
+		;;
+	apply-row)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		apply_row
+		;;
+	sync-network)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		sync_network
+		;;
+	start)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		start_vpn
+		;;
+	ensure-up)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		ensure_vpn_up
+		;;
+	restart)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		restart_vpn
+		;;
+	start-enabled)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		section_exists || exit 0
+		if is_enabled; then
+			start_vpn
+		fi
+		;;
+	stop)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		stop_vpn
+		;;
+	stop-disabled)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		section_exists || exit 0
+		if ! is_enabled; then
+			stop_vpn
+		fi
+		;;
+	restart-selected-if-enabled)
+		valid_section "$SECTION" || die "invalid section name"
+		log "action=$ACTION section=$SECTION selected=$SELECTED_VALUE enable=$ENABLE_VALUE old_selected=$OLD_SELECTED"
+		section_exists || exit 0
+		if is_enabled && selected_changed; then
+			restart_vpn
+		fi
+		;;
+	*)
+		die "unknown action: $ACTION"
+		;;
+esac

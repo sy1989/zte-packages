@@ -1,13 +1,37 @@
 #!/bin/sh
-# 首次安装：建一个不自动启动的 openconnect 接口骨架，LuCI 页面里填好参数再启用。
-# 已存在的配置不动。
+# 安装后只做：注册 ucitrack 触发器 + 迁移旧 myvpns 配置。
+# 不自动创建任何网络接口；如何添加接口见 README.md。
 
-[ "$(uci -q get network.vpn0.proto)" = "openconnect" ] && exit 0
+# openconnect-ui 变更时自动应用服务器切换配置
+uci -q batch <<-EOF >/dev/null
+	delete ucitrack.@openconnect-servers[-1]
+	add ucitrack openconnect-servers
+	set ucitrack.@openconnect-servers[-1].init='openconnect-servers'
+	commit ucitrack
+EOF
 
-uci -q set network.vpn0=interface
-uci -q set network.vpn0.proto='openconnect'
-uci -q set network.vpn0.server=''
-uci -q set network.vpn0.auto='0'
-uci -q commit network
+# 从独立版 luci-app-myvpns 迁移已有服务器列表（只搬不存在的 section）
+if [ -f /etc/config/myvpns ]; then
+	for section in $(uci -q show myvpns | sed -n "s/^myvpns\\.\([A-Za-z0-9_][A-Za-z0-9_]*\)=.*/\1/p"); do
+		[ "$(uci -q get "myvpns.$section")" = "vpn" ] || continue
+		uci -q get "openconnect-ui.$section" >/dev/null 2>&1 && continue
+
+		uci -q set "openconnect-ui.$section=vpn"
+		enable="$(uci -q get "myvpns.$section.enable")"
+		selected="$(uci -q get "myvpns.$section.servername_selected")"
+		[ -n "$enable" ] && uci -q set "openconnect-ui.$section.enable=$enable"
+		[ -n "$selected" ] && uci -q set "openconnect-ui.$section.servername_selected=$selected"
+
+		uci -q show myvpns |
+			sed -n "s/^myvpns\\.$section\\.servernames='\(.*\)'$/\1/p" |
+			while IFS= read -r servername; do
+				uci -q add_list "openconnect-ui.$section.servernames=$servername"
+			done
+	done
+	uci -q commit openconnect-ui
+fi
+
+rm -f /tmp/luci-indexcache.*
+rm -rf /tmp/luci-modulecache/
 
 exit 0

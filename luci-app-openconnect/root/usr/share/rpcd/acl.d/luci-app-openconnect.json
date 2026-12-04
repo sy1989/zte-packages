@@ -12,7 +12,11 @@
 			"ubus": {
 				"luci.openconnect": [ "action", "setCertificates" ]
 			},
-			"uci": [ "network", "openconnect-ui" ]
+			"uci": [ "network", "openconnect-ui" ],
+			"file": {
+				"/etc/init.d/openconnect-servers": [ "exec" ],
+				"/usr/libexec/openconnect/switch": [ "exec" ]
+			}
 		}
 	}
 }

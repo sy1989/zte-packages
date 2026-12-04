@@ -1,12 +1,13 @@
 # zte-packages
 
-ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按 feed 的方式组织，三个包都在仓库根目录：
+ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按 feed 的方式组织，四个包都在仓库根目录：
 
 | 目录 | 包 | 说明 |
 |---|---|---|
 | `openssl/` | `libopenssl`（core 包） | OpenSSL 3.5.7，额外带两个 TLS 密钥回调钩子（弱符号，不影响未链接回调的程序）：160 号暴露 TLS1.2/DTLS1.2 密钥，170 号暴露 TLS1.3 application traffic key + 12B static IV。 |
 | `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
 | `gnutls/` | `libgnutls` | GnuTLS 3.8.10，带 `_gnutls_set_keys()`（TLS1.2/DTLS1.2）与 `_tls13_set_keys()`（TLS1.3）两个密钥钩子和记录序号导出补丁；openconnect 的 GnuTLS 后端靠它把 DTLS/CSTP 记录交给 ZXSEC。 |
+| `luci-app-openconnect/` | `luci-app-openconnect` | LuCI 状态页：连接状态、ZXSEC 遥测、日志，以及每接口多服务器切换；安装后不自动创建接口，用法见该目录 `README.md`。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 
