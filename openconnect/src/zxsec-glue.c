@@ -108,6 +108,24 @@ static int zxrec_env_on(const char *name)
 	return !(e && !strcmp(e, "0"));
 }
 
+/* 老内核不认识 ZX_SEC_OP_F_USER_PTR：置位的 op 会被忽略 flag，按 data_off=0
+ * 从 arena 偏移 0 解出垃圾，tag 校验失败后直接断线——它返回的是 -EBADMSG 或
+ * -EINVAL，不是 -EOPNOTSUPP，所以走不到现有的跨页降级路径。
+ * 启用前先查能力，命令不存在（老内核 default 分支）就当不支持。 */
+static int zxsec_userptr_supported(void)
+{
+	uint64_t caps = 0;
+	int fd, ok;
+
+	fd = open(ZXSEC_DEV_SEC, O_RDWR);
+	if (fd < 0)
+		return 0;
+	ok = ioctl(fd, ZXSEC_IOC_QUERY_CAPS, &caps) == 0 &&
+	     (caps & ZXSEC_CAP_USER_PTR) != 0;
+	close(fd);
+	return ok;
+}
+
 /* 两个后端都用 vpninfo->dtls_ssl 保存数据报会话；HTTPS 会话的字段名不同。
  * 用 void * 比较只是为了给自管记录层一个“连接身份”，不做任何解引用。 */
 #ifdef OPENCONNECT_OPENSSL
@@ -1302,6 +1320,14 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 
 	g_zx.userptr = zxrec_env_on("ZXSEC_USERPTR");
 	g_zx.userptr_ok = 0;
+	if (g_zx.userptr && !zxsec_userptr_supported()) {
+		/* 内核没有这个 UAPI：不报错，静默退回 arena，功能不受影响 */
+		if (g_zx.dbg)
+			fprintf(stderr,
+				"[cstp] kernel has no USER_PTR support, using arena\n");
+		g_zx.userptr = 0;
+		g_zx.userptr_ok = -1;
+	}
 	if (!g_zx.tls_rxbuf) {
 		size_t cap = 0;
 

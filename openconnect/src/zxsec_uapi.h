@@ -27,6 +27,13 @@
 #define ZX_SEC_IOC_SUBMIT_ONE	_IOWR(ZX_SEC_IOC_MAGIC, 0x06, struct zx_sec_op)
 #endif
 
+/* 老内核没有能力查询命令，0x07 落进 default 分支返回 -ENOTTY。
+ * 保留回退定义，这样用新头文件编的二进制在老内核上也能编译并降级。 */
+#ifndef ZX_SEC_IOC_QUERY_CAPS
+#define ZX_SEC_CAP_USER_PTR	(1ULL << 0)
+#define ZX_SEC_IOC_QUERY_CAPS	_IOR(ZX_SEC_IOC_MAGIC, 0x07, __u64)
+#endif
+
 /* ZWRT 内核补丁 257 定义了 ARENA_OPS（ops_ptr 作为 arena 内字节偏移），
  * 但 zx-sec-ctl 自带的 UAPI 头漏了。值与内核补丁一致，回退探测见
  * zxsec-record.c:rl_submit()。 */
@@ -49,6 +56,10 @@
 #define ZXSEC_IOC_FREE_SESS	ZX_SEC_IOC_FREE_SESS
 #define ZXSEC_IOC_SUBMIT_BATCH	ZX_SEC_IOC_SUBMIT_BATCH
 #define ZXSEC_IOC_SUBMIT_ONE	ZX_SEC_IOC_SUBMIT_ONE
+
+/* ---- capability bits ---- */
+#define ZXSEC_IOC_QUERY_CAPS	ZX_SEC_IOC_QUERY_CAPS
+#define ZXSEC_CAP_USER_PTR	ZX_SEC_CAP_USER_PTR
 
 /* ---- algorithm IDs (official enum values, historically called *_BIT) ---- */
 #define ZXSEC_ALG_AES128_GCM_BIT	ZX_SEC_ALG_AES_128_GCM

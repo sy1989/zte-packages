@@ -182,4 +182,13 @@ struct zx_sec_batch {
 #define ZX_SEC_IOC_FREE_SESS	_IOW(ZX_SEC_IOC_MAGIC, 0x04, __u32)
 #define ZX_SEC_IOC_SUBMIT_BATCH	_IOWR(ZX_SEC_IOC_MAGIC, 0x05, struct zx_sec_batch)
 
+/*
+ * Capability probe.  A driver built before ZX_SEC_OP_F_USER_PTR existed has
+ * no case for this command and falls through to its default branch, which
+ * returns -ENOTTY.  Userspace treats that as "not supported" and stays on the
+ * arena path, so one binary runs on both kernel generations.
+ */
+#define ZX_SEC_CAP_USER_PTR	(1ULL << 0)	/* ZX_SEC_OP_F_USER_PTR honoured */
+#define ZX_SEC_IOC_QUERY_CAPS	_IOR(ZX_SEC_IOC_MAGIC, 0x07, __u64)
+
 #endif /* _UAPI_LINUX_ZX279133_SEC_H */

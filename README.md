@@ -500,6 +500,15 @@ WC**，所以这里刻意停在 1 MiB。
 需要内核侧配套：`target/linux/zte/patches-7.3/257-crypto-zx279133-ipsec.patch`
 里的 `ZX_SEC_OP_F_USER_PTR`（`zx_sec_op.reserved` 复用为 `user_ptr`）。
 
+**内核没更新也能跑。** 初始化时用 `ZX_SEC_IOC_QUERY_CAPS`（0x07）探一次
+能力，老驱动的 ioctl `default` 分支返回 `-ENOTTY`，程序据此把
+`ZXSEC_USERPTR` 静默关掉，退回 arena 路径，连接和功能都不受影响。
+
+这个探测是必要的，不能靠“提交一次试试”：老内核不认识
+`ZX_SEC_OP_F_USER_PTR`，会忽略标志位、按 `data_off=0` 从 arena 偏移 0
+解密，拿到的是垃圾，tag 校验失败返回 `-EBADMSG` 或 `-EINVAL`——不是
+`-EOPNOTSUPP`，走不到现有的跨页降级分支，结果是**直接断线**。
+
 前置条件：
 
 ```
