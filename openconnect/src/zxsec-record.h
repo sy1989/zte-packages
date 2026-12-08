@@ -22,7 +22,8 @@
 #include <stdint.h>
 #include <sys/uio.h>
 
-#define ZXREC_MAX_BATCH   16
+#define ZXREC_MAX_BATCH   64   /* 编译期上限（= 驱动 ZX_SEC_MAX_BATCH）*/
+#define ZXREC_DEF_BATCH   16   /* 默认批深；ZXREC_BATCH 可放大到 ZXREC_MAX_BATCH */
 #define ZXREC_TAG_LEN     16
 #define ZXREC_SALT_LEN    4
 #define ZXREC_EXPLICIT_IV_LEN 8   /* TLS/DTLS 1.2 AEAD 记录体内的显式 nonce */

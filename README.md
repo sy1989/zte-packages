@@ -460,10 +460,71 @@ ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩�
 - `ZXSEC_DEBUG` / `ZXSEC_NO_TXAGG` / `ZXSEC_STATS` / `ZXREC_SW_TAG` 在初始化时
   缓存，热路径不再逐包 `getenv`；软件 tag 开关仍可用
   `zxsec_rl_set_sw_tag()` 在运行时切换。
+
+### 批深度：`ZXREC_BATCH`（默认 16，上限 64）
+
+驱动侧 `max_batch` 上报就是 64，`ZX_SEC_MAX_BATCH` 也是 64，所以放大批深
+不需要改驱动。用户态原来卡在两个地方：`ZXREC_MAX_BATCH` 写死 16，以及
+`nslots = arena_size / slot_size = 1 MiB / 64 KiB = 16`。
+
+`ZXREC_BATCH=64` 时槽步长按 `arena_size / max_batch` 收紧到 16 KiB，1 MiB
+arena 正好 64 槽。槽步长只是用户态的布局约定，驱动只校验
+`data_off + span <= arena_size`，不看步长。
+
+代价：单 op 上限从 65280 降到 **16240**（16 KiB − AAD 128 − tag 16）。CSTP
+帧 ≤ MTU 碰不到，但满尺寸 TLS 记录是 16384 明文 + 1 类型 + 16 tag = 16401，
+差 161 字节装不下，会以记录过长断线重连。要消除这个悬崖就得把槽抬到
+20 KiB，arena 变成 1.25 MiB——**但 `arena_cached` 走 `alloc_pages_exact`，
+1 MiB 是 order-8，1.25 MiB 就是 order-9，分配失败率上升且失败会静默退回
+WC**，所以这里刻意停在 1 MiB。
+
+另外 `ARENA_OPS` 会把 4 KiB 的 ops 数组贴在 arena 尾部，64 槽刚好占满时它
+落在第 63 槽里，该槽 payload 上限降为 12144。只有一批真有 64 条记录时才
+会用到第 63 槽，实际不会触发。
+
+收益预期：批上限是「允许」不是「攒批」。30 Mbps 下 CSTP 大约每 400 µs 一条
+记录，一次 `read()` 通常只有 1–3 条，稳态批深远小于 16，放大到 64 只在突发
+时减少 ioctl 次数。要真正吃满必须主动 top-up 等数据，那会增加延迟，不做。
+
 - 四项都只减少用户态 `memcpy`，不改变线上格式，也不碰 `SUBMIT_BATCH` 的次数；
   验证方式仍是 30Mbps 定速 A/B + `pd1_hw_fifo.enq` + 双后端编译。
 - 统计文件新增 `dtls_busy` / `cstp_busy`（驱动 EBUSY 与 glue 层重试总次数），
   同时修正 `RX_SPLIT` 下 CSTP 写方向 seal 统计未计入的问题。
+
+## USER_PTR_DATA：接收方向零拷贝（实验路径，默认关）
+
+`ZXSEC_USERPTR=1` 时，CSTP 接收缓冲区改用 hugetlb 分配，`read()` 直接读进
+这块大页；解密时把密文地址交给驱动，驱动 `pin_user_pages` + `dma_map_single`
+之后由硬件原地读写，删掉「用户缓冲 → arena」那次 `memcpy`。
+
+需要内核侧配套：`target/linux/zte/patches-7.3/257-crypto-zx279133-ipsec.patch`
+里的 `ZX_SEC_OP_F_USER_PTR`（`zx_sec_op.reserved` 复用为 `user_ptr`）。
+
+前置条件：
+
+```
+echo 8 > /proc/sys/vm/nr_hugepages     # 8 × 2 MiB
+```
+
+没有预留大页时 `memfd_create(MFD_HUGETLB)` 会失败，程序自动退回
+`malloc` + arena 路径，功能不受影响。
+
+限制与注意：
+
+- **必须物理连续。** 硬件描述符只有 `src_phys` / `src2_phys` / `dst_phys`
+  三个地址，没有 SG 链表。驱动在 `pin` 之后逐页比对 PFN，不连续就返回
+  `-EOPNOTSUPP`，glue 层收到后永久降级到 arena 路径（`userptr_fb` 加一）。
+- 接收缓冲区尾部留 64 KiB，保证单条记录（≤16 KiB）不会跨 2 MiB 大页边界。
+- 只作用于 **CSTP/TCP 接收**。DTLS 走 `recvmmsg` 直接收到 arena 槽，本来
+  就没有这一跳；发送方向要改 OpenSSL 的 `wbio`，不在本路径范围内。
+- 启用后自动打开 `ZXREC_RX_SPLIT`：否则明文还要 `memcpy` 到 `tls_plbuf`，
+  等于把省下的拷贝又加回来。
+- 原地解密时硬件会把重算的 GCM tag 写回 tag 所在位置，覆盖线上 tag，
+  因此提交前先把线上 tag 备份到栈上，软件校验才有参照。
+- 统计文件新增 `userptr_ok`（成功批次数）/ `userptr_fb`（降级次数）。
+  `userptr_fb` 持续增长说明缓冲区跨页，检查大页预留与 `tls_rxbuf_cap`。
+- 验证：`ZXSEC_USERPTR=1` 与默认路径做 30Mbps 定速 A/B，对比 oc 核、
+  `userptr_ok` 增速、以及 `userptr_fb` 是否为 0。
 
 ## kTLS（实验路径，默认关）
 

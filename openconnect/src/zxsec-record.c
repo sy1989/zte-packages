@@ -137,9 +137,30 @@ int zxsec_rl_init(struct zxsec_rl **out)
 
     rl->arena_size = info.arena_size ? info.arena_size : (2u << 20);
     rl->slot_size  = info.slot_size  ? info.slot_size  : (64u << 10);
-    rl->max_batch  = info.max_batch  ? info.max_batch  : ZXREC_MAX_BATCH;
-    if (rl->max_batch > ZXREC_MAX_BATCH)
-        rl->max_batch = ZXREC_MAX_BATCH;
+    /* 默认批深保持 16（与既有行为一致），ZXREC_BATCH 可放大到硬件上限 64。
+     * 槽步长只是用户态的布局约定，驱动只校验 data_off+span <= arena_size，
+     * 所以 1 MiB arena 里放 64 槽就把步长收紧到 16 KiB，单 op 上限随之从
+     * 65280 降到 16240。CSTP 帧 <= MTU 碰不到，只有满尺寸 TLS 记录
+     * （16384 明文 + 1 类型 + 16 tag = 16401）会撞上限，日志里能看到
+     * "record too long" 后断线重连。 */
+    {
+        uint32_t want = ZXREC_DEF_BATCH;
+        const char *e = getenv("ZXREC_BATCH");
+
+        if (e && *e)
+            want = (uint32_t)strtoul(e, NULL, 10);
+        if (info.max_batch && want > info.max_batch)
+            want = info.max_batch;
+        if (want > ZXREC_MAX_BATCH)
+            want = ZXREC_MAX_BATCH;
+        rl->max_batch = want ? want : ZXREC_DEF_BATCH;
+    }
+    if ((uint64_t)rl->slot_size * rl->max_batch > rl->arena_size) {
+        uint32_t fit = rl->arena_size / rl->max_batch;
+
+        if (fit >= 4096)
+            rl->slot_size = fit;
+    }
     rl->nslots   = rl->arena_size / rl->slot_size;
     /* 单 op payload 同时受槽位布局和驱动 max_op_len 限制；按槽位算出的
      * 65392 超过驱动上限 65280，必须 clamp，否则大包会被驱动拒绝。 */

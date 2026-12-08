@@ -201,9 +201,9 @@ static uint8_t *zxsec_alloc_huge(size_t *len)
     return (uint8_t *)p;
 }
 #define CSTP_MAXREC (CSTP_MAX_PLAIN + ZXREC_OVERHEAD)
-#define CSTP_PLBUF  (272 * 1024)   /* 一批最多 16 条 × 16K 明文 */
-#define CSTP_AGGMAX (32 * 1024)    /* 上行一批最多攒 32KB（≤16 帧，每帧一条记录） */
-#define CSTP_TXBUF  (CSTP_AGGMAX + 16 * ZXREC_OVERHEAD + 256)
+#define CSTP_PLBUF  (272 * 1024)   /* 非 RX_SPLIT 的明文暂存；越界有检查，不随批深放大 */
+#define CSTP_AGGMAX (96 * 1024)    /* 上行一批最多攒 96KB（≤64 帧，每帧一条记录） */
+#define CSTP_TXBUF  (CSTP_AGGMAX + ZXREC_MAX_BATCH * ZXREC_OVERHEAD + 256)
 
 /* 握手阶段 vpninfo 还没注册（TCP-only 时 dtls glue 根本不会初始化），
  * 先把 https_ssl 的 key/salt 暂存，等 cstp_connect() 里 bind 时再装。 */
