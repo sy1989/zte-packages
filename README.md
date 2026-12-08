@@ -464,3 +464,41 @@ ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩�
   验证方式仍是 30Mbps 定速 A/B + `pd1_hw_fifo.enq` + 双后端编译。
 - 统计文件新增 `dtls_busy` / `cstp_busy`（驱动 EBUSY 与 glue 层重试总次数），
   同时修正 `RX_SPLIT` 下 CSTP 写方向 seal 统计未计入的问题。
+
+## kTLS（实验路径，默认关）
+
+`ZXSEC_KTLS=1` 时，CSTP 在握手完成后把 traffic key 装进内核
+`TLS_TX` / `TLS_RX`（`setsockopt(TCP_ULP, "tls")`），之后 socket 上读写的
+就是明文，用户态记录层（`zxsec-record.c` 的 CSTP 部分）整体让位给内核。
+线上格式不变，DTLS 不走这条路径。
+
+| 环境变量 | 作用 |
+|---|---|
+| `ZXSEC_KTLS=1` | 启用 kTLS（TLS1.2） |
+| `ZXSEC_KTLS_TLS13=1` | 额外允许 TLS1.3（见下方风险） |
+
+**它不是批量路径。** 内核 TLS 的软件实现是逐记录的：每次 `send()` 一条
+记录、一次 `crypto_aead_encrypt`，RX 也是每条记录一次解密。ZX279133 的
+SEC 驱动没有实现 `tls_dev_add`，`CONFIG_TLS_DEVICE` 也没开，所以没有
+“一次 doorbell 处理多条记录”的硬件卸载入口。和现有 16 条一批的
+`SUBMIT_BATCH` 相比，SEC 请求次数会多约 16 倍。它的定位是**简化记录层**
+（去掉用户态 AAD/nonce/seq/批提交），不是省 CPU；是否更快取决于单条 SEC
+请求开销与省下的拷贝/uncached arena 读之间的对比，必须实测。
+
+已知限制：
+
+- **ocserv 要求一条 TLS 记录恰好一个 CSTP 帧**（`parse_cstp_data()` 校验
+  `buf_size == 8 + pktlen`）。因此 `send()` 必须一次写完整个帧；非阻塞
+  socket 上发生短写时，内核已经把前半段作为一条记录发出去了，剩余部分
+  无法拼回同一记录，只能让连接失败重连（日志 `kTLS short write`）。
+- **TLS1.3 默认不启用**：post-handshake 消息（NewSessionTicket、KeyUpdate）
+  kTLS 无法交给用户态，收到会解密失败。需要 `ZXSEC_KTLS_TLS13=1` 显式开启，
+  并接受这个风险。
+- 安装顺序是 `TCP_ULP` → `TLS_TX` → `TLS_RX`。一旦 ULP 装上就无法回退到
+  用户态记录层；任一 `setsockopt` 失败都意味着这条连接不能继续用。
+- 只支持 AES-128-GCM / AES-256-GCM（与现有记录层的 gate 一致）。
+- 启用后 `ZXREC_TX_IOV` / `ZXREC_RX_SPLIT` / `ZXREC_RX_ARENA` 都不再参与
+  CSTP 路径（DTLS 仍按原开关走）。
+- 验证：`ZXSEC_KTLS=1` 与默认路径做 30Mbps 定速 A/B，对比 oc 核、
+  `pd1_hw_fifo.enq`；同时跑 `--no-dtls`、TLS1.2、大包 `wget`，确认没有
+  `short write` 与重连。

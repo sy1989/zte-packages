@@ -28,6 +28,61 @@
 #include <time.h>
 #include <unistd.h>
 
+/* kTLS（CSTP 可选路径）：需要内核 TLS UAPI 与 TCP_ULP。
+ * 老工具链头文件可能没有，缺什么补什么，避免依赖内核头版本。 */
+#if defined(__linux__)
+#include <netinet/tcp.h>
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
+#if defined(__has_include)
+# if __has_include(<linux/tls.h>)
+#  include <linux/tls.h>
+# endif
+#else
+#include <linux/tls.h>
+#endif
+#endif
+
+#ifndef TLS_TX
+#define SOL_TLS			282
+#define TLS_TX			1
+#define TLS_RX			2
+#define TLS_1_2_VERSION		0x0303
+#define TLS_1_3_VERSION		0x0304
+#define TLS_CIPHER_AES_GCM_128	51
+#define TLS_CIPHER_AES_GCM_256	52
+#define TLS_CIPHER_AES_GCM_128_IV_SIZE		8
+#define TLS_CIPHER_AES_GCM_128_KEY_SIZE		16
+#define TLS_CIPHER_AES_GCM_128_SALT_SIZE	4
+#define TLS_CIPHER_AES_GCM_128_REC_SEQ_SIZE	8
+#define TLS_CIPHER_AES_GCM_256_IV_SIZE		8
+#define TLS_CIPHER_AES_GCM_256_KEY_SIZE		32
+#define TLS_CIPHER_AES_GCM_256_SALT_SIZE	4
+#define TLS_CIPHER_AES_GCM_256_REC_SEQ_SIZE	8
+struct tls_crypto_info {
+	unsigned short version;
+	unsigned short cipher_type;
+};
+struct tls12_crypto_info_aes_gcm_128 {
+	struct tls_crypto_info info;
+	unsigned char iv[TLS_CIPHER_AES_GCM_128_IV_SIZE];
+	unsigned char key[TLS_CIPHER_AES_GCM_128_KEY_SIZE];
+	unsigned char salt[TLS_CIPHER_AES_GCM_128_SALT_SIZE];
+	unsigned char rec_seq[TLS_CIPHER_AES_GCM_128_REC_SEQ_SIZE];
+};
+struct tls12_crypto_info_aes_gcm_256 {
+	struct tls_crypto_info info;
+	unsigned char iv[TLS_CIPHER_AES_GCM_256_IV_SIZE];
+	unsigned char key[TLS_CIPHER_AES_GCM_256_KEY_SIZE];
+	unsigned char salt[TLS_CIPHER_AES_GCM_256_SALT_SIZE];
+	unsigned char rec_seq[TLS_CIPHER_AES_GCM_256_REC_SEQ_SIZE];
+};
+#endif
+
+#ifndef TCP_ULP
+#define TCP_ULP			31
+#endif
+
 #ifdef OPENCONNECT_OPENSSL
 #include <openssl/ssl.h>
 #elif defined(OPENCONNECT_GNUTLS)
@@ -158,6 +213,8 @@ struct zxsec_glue {
 	int rx_split;                      /* CSTP 收发槽分离 */
 	int rx_arena;                      /* DTLS 直接收包到 arena */
 	int dbg, no_txagg;                 /* 缓存热路径 env，避免每包 getenv */
+	int ktls;                          /* CSTP 已切到内核 TLS（软件 crypto） */
+	int ktls_ver;                      /* 0x0303 / 0x0304，仅调试用 */
 	uint32_t rx_slot_size, rx_nslots;
 	int rx_extra_used;                 /* 同报后续记录已占用的额外槽数 */
 	struct zxsec_pending_key pend[2];
@@ -1016,6 +1073,123 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
  *    上 CONNECT 是第一条应用记录）。
  */
 
+/* ---- kTLS（可选，默认关）----
+ * 把 CSTP 的记录层交给内核：握手完把 traffic key 装进 TLS_TX/TLS_RX，
+ * 之后 socket 上读写的就是明文。它不改变线上格式，只是把“用户态自管
+ * 记录层 + SUBMIT_BATCH”换成“内核逐记录 crypto”。
+ *
+ * 注意：ZX279133 的 SEC 驱动没有实现 tls_dev_add（CONFIG_TLS_DEVICE 也
+ * 没开），所以 kTLS 走的是软件 crypto 路径，每条记录一次异步 aead 请求，
+ * 不是批量。这个分支的定位是简化记录层，不是省 CPU；是否更快取决于
+ * 单条 SEC 请求开销与省下的拷贝/uncached 读之间的对比。
+ *
+ * TLS1.3 的 post-handshake 消息（NewSessionTicket / KeyUpdate）kTLS 无法
+ * 交给用户态，收到会解密失败，所以 TLS1.3 需要显式 ZXSEC_KTLS_TLS13=1。
+ */
+
+/* 内核 TLS1.2 的 nonce = salt(4) || explicit_iv(8)，explicit_iv 在加密时
+ * 被 rec_seq 覆盖；TLS1.3 的 nonce = static_iv(12) XOR seq，内核同样按
+ * salt || iv 拼，所以 iv13 要拆成 salt=前 4 字节、iv=后 8 字节。 */
+static int ktls_set_key(int fd, int tx, int ver, int keylen,
+			const uint8_t *key, const uint8_t *iv,
+			const uint8_t *salt, uint64_t seq)
+{
+	union {
+		struct tls12_crypto_info_aes_gcm_128 g128;
+		struct tls12_crypto_info_aes_gcm_256 g256;
+	} ci;
+	uint8_t *rec_seq;
+	socklen_t clen;
+	int i;
+
+	memset(&ci, 0, sizeof(ci));
+	if (keylen == 16) {
+		ci.g128.info.version = (unsigned short)ver;
+		ci.g128.info.cipher_type = TLS_CIPHER_AES_GCM_128;
+		memcpy(ci.g128.key, key, 16);
+		memcpy(ci.g128.iv, iv, 8);
+		memcpy(ci.g128.salt, salt, 4);
+		rec_seq = ci.g128.rec_seq;
+		clen = sizeof(ci.g128);
+	} else if (keylen == 32) {
+		ci.g256.info.version = (unsigned short)ver;
+		ci.g256.info.cipher_type = TLS_CIPHER_AES_GCM_256;
+		memcpy(ci.g256.key, key, 32);
+		memcpy(ci.g256.iv, iv, 8);
+		memcpy(ci.g256.salt, salt, 4);
+		rec_seq = ci.g256.rec_seq;
+		clen = sizeof(ci.g256);
+	} else {
+		return -EINVAL;
+	}
+	for (i = 0; i < 8; i++)
+		rec_seq[i] = (uint8_t)(seq >> (56 - 8 * i));
+
+	return setsockopt(fd, SOL_TLS, tx ? TLS_TX : TLS_RX, &ci, clen);
+}
+
+static int ktls_install(struct openconnect_info *vpninfo, int is13,
+			const struct zxsec_pending_key *rd,
+			const struct zxsec_pending_key *wr)
+{
+	int fd = vpninfo->ssl_fd;
+	int ver = is13 ? TLS_1_3_VERSION : TLS_1_2_VERSION;
+	uint8_t zero8[8] = { 0 };
+	uint64_t rseq = is13 ? 0 : 1;
+	uint64_t wseq = is13 ? 0 : 1;
+	const uint8_t *riv, *wiv, *rsalt, *wsalt;
+
+	if (!rd->have || !wr->have || rd->keylen != wr->keylen)
+		return -EINVAL;
+
+	if (is13) {
+		rsalt = rd->iv13;
+		riv = rd->iv13 + 4;
+		wsalt = wr->iv13;
+		wiv = wr->iv13 + 4;
+	} else {
+		riv = wiv = zero8;
+		rsalt = rd->salt;
+		wsalt = wr->salt;
+	}
+
+#ifdef OPENCONNECT_GNUTLS
+	/* GnuTLS 的握手记录数不固定，必须读它当前的 sequence_number；
+	 * OpenSSL 固定从 1 开始（Finished 用掉 0）。 */
+	if (!is13 && oc_zxsec_gnutls_get_seq) {
+		uint64_t rs = 0, ws = 0;
+
+		if (oc_zxsec_gnutls_get_seq(g_zx.tls_ssl, &rs, &ws) == 0) {
+			rseq = rs;
+			wseq = ws;
+		}
+	}
+#endif
+
+	if (setsockopt(fd, SOL_TCP, TCP_ULP, "tls", 4) < 0) {
+		vpn_progress(vpninfo, PRG_DEBUG,
+			     _("ZXSEC: kTLS TCP_ULP failed: %s\n"),
+			     strerror(errno));
+		return -errno;
+	}
+	if (ktls_set_key(fd, 1, ver, wr->keylen, wr->key, wiv, wsalt,
+			 wseq) < 0) {
+		vpn_progress(vpninfo, PRG_DEBUG,
+			     _("ZXSEC: kTLS TLS_TX failed: %s\n"),
+			     strerror(errno));
+		/* ULP 已装上，无法退回用户态记录层 */
+		return -EIO;
+	}
+	if (ktls_set_key(fd, 0, ver, rd->keylen, rd->key, riv, rsalt,
+			 rseq) < 0) {
+		vpn_progress(vpninfo, PRG_DEBUG,
+			     _("ZXSEC: kTLS TLS_RX failed: %s\n"),
+			     strerror(errno));
+		return -EIO;
+	}
+	return 0;
+}
+
 int zxsec_cstp_active(struct openconnect_info *vpninfo)
 {
 	if (!g_zx.tls_active || !g_zx.tls_rl || !g_zx.tls_rxbuf || !g_zx.tls_plbuf)
@@ -1042,6 +1216,8 @@ void zxsec_glue_tls_unbind(struct openconnect_info *vpninfo)
 	g_zx.tls_tx_batch = 0;
 	g_zx.tls_tx_nwire = 0;
 	g_zx.tls_tx_wire_len = 0;
+	g_zx.ktls = 0;
+	g_zx.ktls_ver = 0;
 	zxsec_wipe_pending(&g_zx.pend[0]);
 	zxsec_wipe_pending(&g_zx.pend[1]);
 	g_zx.pend[0].have = g_zx.pend[1].have = 0;
@@ -1054,6 +1230,9 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 	void *ssl = ZX_HTTPS_SESSION(vpninfo);
 	int ok = 0;
 	const char *cipher_name = "AES-GCM";
+	struct zxsec_pending_key ktls_rd = { 0 }, ktls_wr = { 0 };
+	const char *ktls_env;
+	int have_ktls_keys = 0;
 	int is13;
 
 	g_zx.vpninfo = vpninfo;
@@ -1062,6 +1241,8 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 	g_zx.dbg = getenv("ZXSEC_DEBUG") != NULL;
 	g_zx.no_txagg = getenv("ZXSEC_NO_TXAGG") != NULL;
 	g_zx.tls_active = 0;
+	g_zx.ktls = 0;
+	g_zx.ktls_ver = 0;
 	g_zx.tls_key[0] = g_zx.tls_key[1] = 0;
 	g_zx.tls13 = 0;
 	g_zx.tls_ssl = ssl;
@@ -1145,7 +1326,11 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 		return;
 	}
 
-	/* 两方向密钥已装进硬件会话，用户态暂存副本不再需要 */
+	/* 两方向密钥已装进硬件会话，用户态暂存副本不再需要。
+	 * kTLS 需要原始 key/iv，先拷一份到栈上，装完立刻清。 */
+	memcpy(&ktls_rd, &g_zx.pend[0], sizeof(ktls_rd));
+	memcpy(&ktls_wr, &g_zx.pend[1], sizeof(ktls_wr));
+	have_ktls_keys = 1;
 	zxsec_wipe_pending(&g_zx.pend[0]);
 	zxsec_wipe_pending(&g_zx.pend[1]);
 
@@ -1186,6 +1371,8 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 	}
 #endif
 	if (!ok) {
+		zxsec_wipe_pending(&ktls_rd);
+		zxsec_wipe_pending(&ktls_wr);
 		vpn_progress(vpninfo, PRG_DEBUG,
 			     _("ZXSEC: CSTP version/cipher not supported by record layer, disabled\n"));
 		return;
@@ -1208,9 +1395,45 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 #endif
 
 	g_zx.tls_active = 1;
-	vpn_progress(vpninfo, PRG_INFO,
-		     _("ZXSEC: CSTP batch record layer ENABLED (%s)\n"),
-		     cipher_name);
+
+	/* kTLS 可选路径：默认关，只有显式 ZXSEC_KTLS=1 才启用。
+	 * TLS1.3 还需要 ZXSEC_KTLS_TLS13=1（post-handshake 消息风险）。 */
+	ktls_env = getenv("ZXSEC_KTLS");
+	if (have_ktls_keys && ktls_env && strcmp(ktls_env, "0")) {
+		const char *e13 = getenv("ZXSEC_KTLS_TLS13");
+		int allow13 = e13 && strcmp(e13, "0");
+		int kr = -1;
+
+		if (is13 && !allow13) {
+			vpn_progress(vpninfo, PRG_INFO,
+				     _("ZXSEC: kTLS skipped for TLS1.3 (set ZXSEC_KTLS_TLS13=1 to force)\n"));
+		} else {
+			kr = ktls_install(vpninfo, is13, &ktls_rd, &ktls_wr);
+		}
+		if (kr == 0) {
+			g_zx.ktls = 1;
+			g_zx.ktls_ver = is13 ? TLS_1_3_VERSION : TLS_1_2_VERSION;
+			vpn_progress(vpninfo, PRG_INFO,
+				     _("ZXSEC: CSTP kTLS ENABLED (%s)\n"),
+				     cipher_name);
+		} else if (kr == -EIO) {
+			/* TCP_ULP 已经装上，socket 上的数据从此由内核
+			 * 记录层解释；用户态记录层再读写只会双重加解密。 */
+			g_zx.tls_active = 0;
+			vpn_progress(vpninfo, PRG_ERR,
+				     _("ZXSEC: kTLS key install failed after TCP_ULP, connection unusable\n"));
+		} else if (kr != -1) {
+			vpn_progress(vpninfo, PRG_ERR,
+				     _("ZXSEC: kTLS setup failed, keeping userspace record layer\n"));
+		}
+	}
+	zxsec_wipe_pending(&ktls_rd);
+	zxsec_wipe_pending(&ktls_wr);
+
+	if (!g_zx.ktls)
+		vpn_progress(vpninfo, PRG_INFO,
+			     _("ZXSEC: CSTP batch record layer ENABLED (%s)\n"),
+			     cipher_name);
 }
 
 static int cstp_write_full(int fd, const uint8_t *p, size_t len)
@@ -1313,6 +1536,105 @@ static int cstp_fill(struct zxsec_glue *g, struct openconnect_info *vpninfo)
 	return 1;
 }
 
+/* ---- kTLS 的收发 ----
+ * 内核接管记录层后 socket 上是明文流：
+ *   RX：一次 read 可能带回多帧，也可能只有半帧，必须按 CSTP 头自己切；
+ *   TX：一次 write 必须恰好一帧——ocserv 的 parse_cstp_data() 校验
+ *       buf_size == 8 + pktlen，部分写会被拆成两条记录而断连。
+ */
+static int ktls_cstp_read(struct zxsec_glue *g,
+			  struct openconnect_info *vpninfo,
+			  void *buf, int maxlen)
+{
+	for (;;) {
+		size_t avail = g->tls_rxlen;
+		size_t off = g->tls_rxoff;
+		size_t want = 0;
+
+		if (avail) {
+			if (maxlen == 1) {
+				/* http.c 的 ssl_gets() 逐字节读，此时还不是
+				 * CSTP 帧，按流返回，不能解析帧头。 */
+				want = 1;
+			} else if (avail >= 8) {
+				size_t plen = ((size_t)g->tls_rxbuf[off + 4] << 8)
+					      | g->tls_rxbuf[off + 5];
+
+				if (plen > CSTP_MAX_PLAIN) {
+					vpn_progress(vpninfo, PRG_ERR,
+						     _("ZXSEC: kTLS bad CSTP length %zu\n"),
+						     plen);
+					return -EIO;
+				}
+				want = 8 + plen;
+				if (want > (size_t)maxlen)
+					want = (size_t)maxlen;
+			}
+			/* avail < 8 且不是逐字节读：等齐帧头再返回 */
+
+			if (want && avail >= want) {
+				memcpy(buf, g->tls_rxbuf + off, want);
+				g->tls_rxoff += want;
+				g->tls_rxlen -= want;
+				if (!g->tls_rxlen)
+					g->tls_rxoff = 0;
+				if (maxlen != 1) {
+					/* 逐字节读是 HTTP 阶段，不算隧道包 */
+					g->st_cstp_rx_pkts++;
+					g->st_cstp_rx_bytes +=
+						(unsigned long long)want;
+				}
+				return (int)want;
+			}
+		}
+
+		{
+			int f = cstp_fill(g, vpninfo);
+
+			if (f > 0)
+				continue;
+			if (f == -2)
+				return 0;	/* EOF */
+			if (f < 0)
+				return -EIO;
+			return -EAGAIN;
+		}
+	}
+}
+
+static int ktls_cstp_write(struct zxsec_glue *g,
+			   struct openconnect_info *vpninfo,
+			   void *buf, int len)
+{
+	ssize_t n;
+
+	if (len == 0)
+		return 0;
+
+	n = send(vpninfo->ssl_fd, buf, (size_t)len,
+		 MSG_DONTWAIT | MSG_NOSIGNAL);
+	if (n < 0) {
+		if (errno == EINTR || errno == EAGAIN ||
+		    errno == EWOULDBLOCK)
+			return -EAGAIN;
+		vpn_progress(vpninfo, PRG_ERR,
+			     _("ZXSEC: kTLS write failed: %s\n"),
+			     strerror(errno));
+		return -EIO;
+	}
+	if (n != (ssize_t)len) {
+		/* 内核已经把前面的字节作为一条记录加密并排队，剩余部分
+		 * 再写就是第二条记录。这个连接无法继续用。 */
+		vpn_progress(vpninfo, PRG_ERR,
+			     _("ZXSEC: kTLS short write %zd/%d\n"), n, len);
+		return -EIO;
+	}
+
+	g->st_cstp_tx_pkts++;
+	g->st_cstp_tx_bytes += (unsigned long long)len;
+	return len;
+}
+
 /* 返回约定与 ssl_nonblock_read 一致：>0 字节数；0 = 连接结束；
  * -EAGAIN = 暂无数据（调用方决定等还是当 0）；<0 其他错误。
  *
@@ -1328,6 +1650,9 @@ int zxsec_cstp_read(struct openconnect_info *vpninfo, void *buf, int maxlen)
 
 	if (maxlen <= 0)
 		return 0;
+
+	if (g->ktls)
+		return ktls_cstp_read(g, vpninfo, buf, maxlen);
 
 	/* 队列里还有已解密的记录（http.c 会 1 字节 1 字节地读响应头） */
 have_plain:
@@ -1605,6 +1930,9 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 			     _("ZXSEC: CSTP write length %d out of range\n"), len);
 		return -EIO;
 	}
+
+	if (g->ktls)
+		return ktls_cstp_write(g, vpninfo, buf, len);
 
 	if (g->tls_tx_len || g->tls_tx_nwire) {	/* 上一轮封好的还没写完 */
 		if (g->tls_tx_plen != len) {
