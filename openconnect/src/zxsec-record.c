@@ -24,7 +24,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define ZXREC_AAD_OFF    128
+/* 线上头写在 AAD 之后、数据区之前的空闲前缀里；AAD 实际最多 13B，
+ * 选 16 字节对齐，后面 21B（DTLS 头 13 + 显式 IV 8）不会碰到 128。 */
+#define ZXREC_WIRE_HDR_OFF 16
 
 /* NPU 忙时的短退避参数：8 次 × 500us ≈ 4ms 上限 */
 #define ZXREC_BUSY_RETRIES  8
@@ -188,6 +190,15 @@ int zxsec_rl_init(struct zxsec_rl **out)
 
     *out = rl;
     return 0;
+}
+
+uint8_t *zxsec_rl_arena(struct zxsec_rl *rl, uint32_t *slot_size)
+{
+    if (!rl)
+        return NULL;
+    if (slot_size)
+        *slot_size = rl->slot_size;
+    return rl->arena;
 }
 
 void zxsec_rl_close(struct zxsec_rl *rl)
@@ -473,8 +484,9 @@ static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
 }
 
 static void rl_fill_req(struct zx_sec_op *r, uint32_t sess,
-                        uint32_t slot_base, size_t data_len,
-                        const uint8_t *nonce12, size_t aad_len, int is_dec)
+                        uint32_t slot_base, uint32_t data_off,
+                        size_t data_len, const uint8_t *nonce12,
+                        size_t aad_len, int is_dec)
 {
     static int w4b0 = -1;
 
@@ -492,7 +504,7 @@ static void rl_fill_req(struct zx_sec_op *r, uint32_t sess,
     r->dir = (uint8_t)(is_dec ? w4b0 : 0);
     r->tag_len = ZXREC_TAG_LEN;
     r->aad_len = (uint16_t)aad_len;
-    r->data_off = slot_base + ZXREC_AAD_OFF;
+    r->data_off = data_off;
     r->aad_off = slot_base;              /* 旧结构里的 slot_off，官方名为 aad_off */
     r->payload_len = (uint32_t)data_len;
     memcpy(r->iv, nonce12, ZXREC_NONCE_LEN);
@@ -500,10 +512,10 @@ static void rl_fill_req(struct zx_sec_op *r, uint32_t sess,
 
 /* ---------------- 加密（TX） ---------------- */
 
-int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
-                  const struct iovec *in, int n,
-                  uint8_t *out, size_t outcap, size_t *outlen,
-                  struct iovec *dgram_out, int max_dgrams, int *n_dgrams)
+int zxsec_rl_seal_wire(struct zxsec_rl *rl, int is_dtls,
+                       const struct iovec *in, int n,
+                       struct zxrec_wire *wire, int max_wire,
+                       int *n_wire, size_t *wire_len)
 {
     struct zxrec_dir *d = &rl->w;
     struct zx_sec_op stack_ops[ZXREC_MAX_BATCH];
@@ -511,8 +523,8 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
     uint64_t seq8[ZXREC_MAX_BATCH];
     uint32_t slot_base[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
-    uint8_t *cursor = out;
     int tls13 = !is_dtls && d->tls13;
+    size_t total = 0;
     int ret;
 
     if (!d->have_key) {
@@ -523,6 +535,8 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
         ZXDBG("seal: bad n=%d max_batch=%u\n", n, rl->max_batch);
         return -EINVAL;
     }
+    if (!wire || max_wire < n)
+        return -ENOBUFS;
 
     for (int i = 0; i < n; i++) {
         slot_base[i] = (uint32_t)i * rl->slot_size;
@@ -557,7 +571,8 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
                 build_nonce13(d, nonce12, seq8[i]);
             else
                 build_nonce(d, nonce12, seq8[i]);
-            rl_fill_req(&reqs[i], d->sess_id, slot_base[i], ct_len[i],
+            rl_fill_req(&reqs[i], d->sess_id, slot_base[i],
+                        slot_base[i] + ZXREC_AAD_OFF, ct_len[i],
                         nonce12, tls13 ? ZXREC_AAD13_LEN : ZXREC_AAD_LEN, 0);
         }
         d->seq++;                       /* TLS 计数器跨记录递增 */
@@ -569,23 +584,23 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
     rl->seal_ops += (unsigned long)n;
 
     for (int i = 0; i < n; i++) {
-        size_t rec_payload, rec_total;
+        size_t rec_payload, hdr_len, prefix_len;
+        uint8_t *slot = rl->arena + slot_base[i];
+        uint8_t *h = slot + ZXREC_WIRE_HDR_OFF;
+        uint64_t s = seq8[i] & 0xffffffffffffULL;
 
         if (tls13) {
             rec_payload = ct_len[i] + ZXREC_TAG_LEN;
-            rec_total = ZXREC_TLS_HDR_LEN + rec_payload;
+            hdr_len = ZXREC_TLS_HDR_LEN;
+            prefix_len = hdr_len;
         } else {
             rec_payload = ct_len[i] + ZXREC_EXPLICIT_IV_LEN + ZXREC_TAG_LEN;
-            rec_total = (is_dtls ? ZXREC_DTLS_HDR_LEN : ZXREC_TLS_HDR_LEN)
-                        + rec_payload;
+            hdr_len = is_dtls ? ZXREC_DTLS_HDR_LEN : ZXREC_TLS_HDR_LEN;
+            prefix_len = hdr_len + ZXREC_EXPLICIT_IV_LEN;
         }
 
-        if ((size_t)(cursor - out) + rec_total > outcap)
-            return -ENOBUFS;
-
+        /* 线上头写在槽前缀，不再写进调用方的连续输出缓冲 */
         if (is_dtls) {
-            uint8_t *h = cursor;
-            uint64_t s = seq8[i] & 0xffffffffffffULL;   /* 48 位 seq */
             h[0] = REC_APPDATA;
             h[1] = VER_DTLS12_HI;
             h[2] = VER_DTLS12_LO;
@@ -600,43 +615,66 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
             h[11] = (uint8_t)(rec_payload >> 8);
             h[12] = (uint8_t)(rec_payload & 0xff);
         } else {
-            /* TLS1.2 与 TLS1.3 的明文记录头完全同型：0x17,0x0303,len */
-            cursor[0] = REC_APPDATA;
-            cursor[1] = VER_TLS12_HI;
-            cursor[2] = VER_TLS12_LO;
-            cursor[3] = (uint8_t)(rec_payload >> 8);
-            cursor[4] = (uint8_t)(rec_payload & 0xff);
+            h[0] = REC_APPDATA;
+            h[1] = VER_TLS12_HI;
+            h[2] = VER_TLS12_LO;
+            h[3] = (uint8_t)(rec_payload >> 8);
+            h[4] = (uint8_t)(rec_payload & 0xff);
         }
-        {
-            uint8_t *dst = cursor + (is_dtls ? ZXREC_DTLS_HDR_LEN
-                                             : ZXREC_TLS_HDR_LEN);
-            uint8_t *slot = rl->arena + slot_base[i];
+        if (!tls13) {
+            /* 显式 nonce 紧跟记录头，放在同一个 iov 里；内容就是 seq8 */
+            uint64_t sn = seq8[i];
+            for (int k = 0; k < ZXREC_EXPLICIT_IV_LEN; k++)
+                h[hdr_len + k] = (uint8_t)(sn >> (56 - 8 * k));
+        }
 
-            if (tls13) {
-                /* 记录体 = 密文 ‖ tag（1.3 无显式 nonce） */
-                memcpy(dst, slot + ZXREC_AAD_OFF, rec_payload);
-            } else {
-                uint64_t sn = seq8[i];
-                /* 记录体 = 显式 nonce(8) || 密文 || tag。显式部分就是 seq
-                 * （DTLS 为 epoch||seq48），必须与实际加密用的 nonce 一致，
-                 * 对端靠它重建 12 字节 nonce。漏写会让对端把密文前 8 字节
-                 * 当成 nonce，整条记录解密失败。 */
-                for (int k = 0; k < ZXREC_EXPLICIT_IV_LEN; k++)
-                    dst[k] = (uint8_t)(sn >> (56 - 8 * k));
-                memcpy(dst + ZXREC_EXPLICIT_IV_LEN, slot + ZXREC_AAD_OFF,
-                       ct_len[i] + ZXREC_TAG_LEN);
-            }
-        }
-        if (dgram_out && i < max_dgrams) {
-            dgram_out[i].iov_base = cursor;
-            dgram_out[i].iov_len  = rec_total;
-        }
-        cursor += rec_total;
+        wire[i].hdr.iov_base = h;
+        wire[i].hdr.iov_len  = prefix_len;
+        wire[i].body.iov_base = slot + ZXREC_AAD_OFF;
+        wire[i].body.iov_len  = rec_payload - (tls13 ? 0 : ZXREC_EXPLICIT_IV_LEN);
+        total += wire[i].hdr.iov_len + wire[i].body.iov_len;
     }
 
+    if (n_wire)
+        *n_wire = n;
+    if (wire_len)
+        *wire_len = total;
+    return 0;
+}
+
+int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
+                  const struct iovec *in, int n,
+                  uint8_t *out, size_t outcap, size_t *outlen,
+                  struct iovec *dgram_out, int max_dgrams, int *n_dgrams)
+{
+    struct zxrec_wire wire[ZXREC_MAX_BATCH];
+    int n_wire = 0, i;
+    size_t total = 0, cursor = 0;
+    int ret;
+
+    ret = zxsec_rl_seal_wire(rl, is_dtls, in, n, wire, ZXREC_MAX_BATCH,
+                             &n_wire, &total);
+    if (ret)
+        return ret;
+    if (total > outcap)
+        return -ENOBUFS;
+
+    for (i = 0; i < n_wire; i++) {
+        size_t start = cursor;
+
+        memcpy(out + cursor, wire[i].hdr.iov_base, wire[i].hdr.iov_len);
+        cursor += wire[i].hdr.iov_len;
+        memcpy(out + cursor, wire[i].body.iov_base, wire[i].body.iov_len);
+        cursor += wire[i].body.iov_len;
+        if (dgram_out && i < max_dgrams) {
+            dgram_out[i].iov_base = out + start;
+            dgram_out[i].iov_len  = cursor - start;
+        }
+    }
     if (n_dgrams)
-        *n_dgrams = is_dtls ? n : 0;
-    *outlen = (size_t)(cursor - out);
+        *n_dgrams = is_dtls ? n_wire : 0;
+    if (outlen)
+        *outlen = cursor;
     return 0;
 }
 
@@ -652,12 +690,14 @@ static int zx_sw_tag(void)
 
 int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                        const struct iovec *in, int n,
-                       struct iovec *out, int *out_lens, uint8_t *types)
+                       struct iovec *out, int *out_lens, uint8_t *types,
+                       int input_in_arena)
 {
     struct zxrec_dir *d = &rl->r;
     struct zx_sec_op stack_ops[ZXREC_MAX_BATCH];
     struct zx_sec_op *reqs = rl_ops_buf(rl, stack_ops);
     uint32_t slot_base[ZXREC_MAX_BATCH];
+    uint32_t data_off[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];
 
@@ -695,24 +735,47 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                   i, ct_len[i], len - ZXREC_DTLS_HDR_LEN);
             return -EBADMSG;
         }
-        slot_base[i] = (uint32_t)i * rl->slot_size;
-        if (ct_len[i] > rl_slot_cap(rl, slot_base[i])) {
-            ZXDBG("open_dtls[%d]: ct too big %zu cap=%zu\n",
-                  i, ct_len[i], rl_slot_cap(rl, slot_base[i]));
-            return -EINVAL;
+        if (input_in_arena) {
+            /* 记录可能来自第 N 个数据报而不是第 i 条记录；按指针反推槽号 */
+            size_t rel = (size_t)((uintptr_t)p - (uintptr_t)rl->arena);
+
+            if (rel < ZXREC_AAD_OFF || rel >= (size_t)rl->arena_size)
+                return -EINVAL;
+            slot_base[i] = (uint32_t)(rel / rl->slot_size) * rl->slot_size;
+            data_off[i] = (uint32_t)(rel + ZXREC_DTLS_HDR_LEN
+                                     + ZXREC_EXPLICIT_IV_LEN);
+        } else {
+            slot_base[i] = (uint32_t)i * rl->slot_size;
+            data_off[i] = slot_base[i] + ZXREC_AAD_OFF;
+        }
+        {
+            size_t cap = rl_slot_cap(rl, slot_base[i]);
+
+            if (input_in_arena)
+                cap = cap > ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN
+                    ? cap - (ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN) : 0;
+            if (ct_len[i] > cap) {
+                ZXDBG("open_dtls[%d]: ct too big %zu cap=%zu\n",
+                      i, ct_len[i], cap);
+                return -EINVAL;
+            }
         }
 
         seq8[i] = ((uint64_t)epoch << 48) | seq48;
         uint8_t *slot = rl->arena + slot_base[i];
+
         build_aad(slot, seq8[i], ct_len[i], 1);
-        /* 密文 + tag 一起拷入（跳过 8 字节显式 nonce） */
-        memcpy(slot + ZXREC_AAD_OFF,
-               p + ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN,
-               ct_len[i] + ZXREC_TAG_LEN);
+        if (!input_in_arena) {
+            /* 密文 + tag 一起拷入（跳过 8 字节显式 nonce）。
+             * 回退路径的源也可能在 arena 里，源/目的会重叠，用 memmove。 */
+            memmove(slot + ZXREC_AAD_OFF,
+                    p + ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN,
+                    ct_len[i] + ZXREC_TAG_LEN);
+        }
 
         uint8_t nonce12[ZXREC_NONCE_LEN];
         build_nonce(d, nonce12, seq8[i]);
-        rl_fill_req(&reqs[i], d->sess_id, slot_base[i], ct_len[i],
+        rl_fill_req(&reqs[i], d->sess_id, slot_base[i], data_off[i], ct_len[i],
                     nonce12, ZXREC_AAD_LEN, 1);
     }
 
@@ -732,7 +795,7 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
             const uint8_t *wire_tag = (const uint8_t *)in[i].iov_base
                                       + ZXREC_DTLS_HDR_LEN
                                       + ZXREC_EXPLICIT_IV_LEN + ct_len[i];
-            const uint8_t *hw_tag = rl->arena + slot_base[i] + ZXREC_AAD_OFF + ct_len[i];
+            const uint8_t *hw_tag = rl->arena + data_off[i] + ct_len[i];
             if (zxsec_tag_diff(hw_tag, wire_tag, ZXREC_TAG_LEN)) {
                 ZXDBG("open_dtls[%d]: tag mismatch (seq %llu)\n",
                       i, (unsigned long long)seq8[i]);
@@ -741,7 +804,7 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
         }
     }
     for (int i = 0; i < n; i++) {
-        out[i].iov_base = rl->arena + slot_base[i] + ZXREC_AAD_OFF;
+        out[i].iov_base = rl->arena + data_off[i];
         out_lens[i] = (int)ct_len[i];
         types[i] = REC_APPDATA;
     }
@@ -851,7 +914,8 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
                 build_nonce13(d, nonce12, seq8[i]);
             else
                 build_nonce(d, nonce12, seq8[i]);
-            rl_fill_req(&reqs[i], d->sess_id, slot_base[i], ct_len[i],
+            rl_fill_req(&reqs[i], d->sess_id, slot_base[i],
+                        slot_base[i] + ZXREC_AAD_OFF, ct_len[i],
                         nonce12,
                         tls13 ? ZXREC_AAD13_LEN : ZXREC_AAD_LEN, 1);
         }

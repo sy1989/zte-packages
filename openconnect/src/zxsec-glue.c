@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -37,6 +38,18 @@
 #include "zxsec-record.h"
 #include "zxsec-glue.h"
 #include "zxsec_uapi.h"
+
+/* 新路径默认开启；设成 0 即回到原来的拷贝路径，便于逐项 A/B。
+ * ZXREC_TX_IOV   : 发送直接从 arena 写 socket（DTLS sendmmsg / CSTP writev）
+ * ZXREC_RX_SPLIT : CSTP 收发 arena 分离，解密明文原地保留在 RX 槽
+ * ZXREC_RX_ARENA : DTLS recvmmsg 直接收到 arena 槽
+ */
+static int zxrec_env_on(const char *name)
+{
+	const char *e = getenv(name);
+
+	return !(e && !strcmp(e, "0"));
+}
 
 /* 两个后端都用 vpninfo->dtls_ssl 保存数据报会话；HTTPS 会话的字段名不同。
  * 用 void * 比较只是为了给自管记录层一个“连接身份”，不做任何解引用。 */
@@ -139,7 +152,13 @@ struct zxsec_glue {
 	void *tls_ssl;                     /* bind 时的 https_ssl，防串连接 */
 	struct zxsec_rl *rl;
 	struct zxsec_rl *tls_rl;
+	struct zxsec_rl *tls_wrl;          /* CSTP 写方向独立 arena（RX_SPLIT） */
 	struct openconnect_info *vpninfo;
+	int tx_iov;                        /* 发送直接引用 arena */
+	int rx_split;                      /* CSTP 收发槽分离 */
+	int rx_arena;                      /* DTLS 直接收包到 arena */
+	uint8_t *rx_arena_base;            /* 用于判断记录是否落在同一槽 */
+	uint32_t rx_slot_size;
 	struct zxsec_pending_key pend[2];
 
 	/* CSTP 接收：记录缓冲 + 当前记录的明文（arena 槽会被下一次 seal 覆盖，
@@ -151,12 +170,16 @@ struct zxsec_glue {
 	size_t tls_pl_off[ZXREC_MAX_BATCH];
 	size_t tls_pl_len[ZXREC_MAX_BATCH];
 	size_t tls_pl_pos[ZXREC_MAX_BATCH];
+	uint8_t *tls_pl_ptr[ZXREC_MAX_BATCH];           /* RX_SPLIT：直接指向 RX 槽 */
 	uint8_t *tls_txbuf;
 	size_t tls_tx_len;                 /* 已封装的记录长度 */
 	size_t tls_tx_off;                 /* 已写出多少（非阻塞续写） */
 	size_t tls_tx_done;                /* 本轮封完后覆盖到的明文偏移 */
 	int tls_tx_plen;                   /* 对应上层那次写的长度 */
 	int tls_tx_batch;                  /* 已封装数据是否覆盖了整个调用 */
+	int tls_tx_niov;                   /* TX_IOV：wire iov 个数 */
+	size_t tls_tx_wire_len;            /* TX_IOV：这批 wire 的总字节数 */
+	struct iovec tls_tx_wire[ZXREC_MAX_BATCH * 2];
 	uint8_t *tls_agg;                  /* 上行攒批暂存（CSTP_AGGMAX） */
 
 	/* RX 批量缓存 */
@@ -452,13 +475,24 @@ void oc_zxsec_gnutls13_on_keys(void *session, int is_write,
 
 void zxsec_glue_dtls_init(struct openconnect_info *vpninfo)
 {
+	uint8_t *arena = NULL;
+	uint32_t slot_size = 0;
+
 	g_zx.vpninfo = vpninfo;
+	g_zx.tx_iov = zxrec_env_on("ZXREC_TX_IOV");
+	g_zx.rx_arena = zxrec_env_on("ZXREC_RX_ARENA");
 	if (!g_zx.rl && zxsec_rl_init(&g_zx.rl)) {
 		vpn_progress(vpninfo, PRG_ERR,
 			     _("ZXSEC: cannot open %s, batching disabled\n"),
 			     ZXSEC_DEV_SEC);
 		return;
 	}
+	if (g_zx.rx_arena && g_zx.rl)
+		arena = zxsec_rl_arena(g_zx.rl, &slot_size);
+	if (!arena || slot_size < ZXREC_AAD_OFF + RX_BUF)
+		g_zx.rx_arena = 0;
+	g_zx.rx_arena_base = g_zx.rx_arena ? arena : NULL;
+	g_zx.rx_slot_size = g_zx.rx_arena ? slot_size : 0;
 	if (!g_zx.rxbuf[0]) {
 		for (int i = 0; i < RX_DGRAM; i++)
 			g_zx.rxbuf[i] = malloc(RX_BUF);
@@ -467,7 +501,10 @@ void zxsec_glue_dtls_init(struct openconnect_info *vpninfo)
 		g_zx.tx_outbuf = malloc(RX_RECS * RX_BUF);
 	memset(g_zx.rxmsg, 0, sizeof(g_zx.rxmsg));
 	for (int i = 0; i < RX_DGRAM; i++) {
-		g_zx.rxiov[i].iov_base = g_zx.rxbuf[i];
+		/* RX_ARENA：数据报直接落到第 i 个槽的数据区，省掉 rxbuf→arena */
+		g_zx.rxiov[i].iov_base = g_zx.rx_arena
+			? arena + (size_t)i * slot_size + ZXREC_AAD_OFF
+			: g_zx.rxbuf[i];
 		g_zx.rxiov[i].iov_len  = RX_BUF;
 		g_zx.rxmsg[i].msg_hdr.msg_iov    = &g_zx.rxiov[i];
 		g_zx.rxmsg[i].msg_hdr.msg_iovlen = 1;
@@ -575,7 +612,8 @@ static int flatten_dtls(struct zxsec_glue *g)
 	int out = 0;
 
 	for (int i = g->dgram_off; i < g->dgram_n && out < RX_RECS; i++) {
-		uint8_t *p = g->rxbuf[i];
+		/* RX_ARENA 时数据报直接落在 arena 槽里；rxbuf[i] 只是回退缓冲 */
+		uint8_t *p = g->rxiov[i].iov_base;
 		size_t len = g->rxmsg[i].msg_len;
 		size_t off = (i == g->dgram_off) ? g->dgram_inner_off : 0;
 
@@ -634,16 +672,34 @@ int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 		n = flatten_dtls(g);
 		if (n == 0)
 			continue;		/* 本批全是非应用数据，继续收 */
-		/* flatten 会推进 dgram_off；若解密因 NPU 忙失败，必须回退
-		 * 这两个游标再重试，否则已收走的数据报会静默丢失。 */
+		/* 一条数据报里含多条应用记录时，它们落在同一个 arena 槽，
+		 * AAD 会互相覆盖；这批退回拷贝路径逐条分槽。 */
 		{
+			int arena_input = g->rx_arena;
+
+			for (int a = 0; a < n && arena_input; a++) {
+				size_t sa = ((uintptr_t)g->reciov[a].iov_base
+					     - (uintptr_t)g->rx_arena_base)
+					    / g->rx_slot_size;
+				for (int b = a + 1; b < n; b++) {
+					size_t sb = ((uintptr_t)g->reciov[b].iov_base
+						     - (uintptr_t)g->rx_arena_base)
+						    / g->rx_slot_size;
+					if (sa == sb) {
+						arena_input = 0;
+						break;
+					}
+				}
+			}
+			/* flatten 会推进 dgram_off；若解密因 NPU 忙失败，必须回退
+			 * 这两个游标再重试，否则已收走的数据报会静默丢失。 */
 			int saved_off = g->dgram_off;
 			size_t saved_inner = g->dgram_inner_off;
 
 			do {
 				r = zxsec_rl_open_dtls(g->rl, g->reciov, n,
 						      g->plain, g->plain_len,
-						      g->types);
+						      g->types, arena_input);
 				if (r != -EBUSY)
 					break;
 				g->dgram_off = saved_off;
@@ -690,34 +746,58 @@ int zxsec_dtls_write(struct openconnect_info *vpninfo, void *buf, int len)
 {
 	struct zxsec_glue *g = &g_zx;
 	struct iovec in = { buf, (size_t)len };
-	/* 复用批量路径的堆缓冲：单包写（DPD/keepalive）与批量写都在主循环
-	 * 里串行调用，不会重入；栈上不再放 1700B。 */
+	struct zxrec_wire wire[1];
+	struct iovec iov[2];
+	struct msghdr msg;
 	uint8_t *outbuf = g->tx_outbuf;
 	size_t outcap = RX_RECS * RX_BUF;
 	size_t outlen = 0;
 	struct iovec dgram[1];
-	int nd = 0;
-	int r;
+	int nd = 0, nw = 0, r = -EIO;
 
-	if (!outbuf) {
-		vpn_progress(vpninfo, PRG_ERR, _("ZXSEC: tx buffer unavailable\n"));
-		return -EIO;
+	if (g->tx_iov) {
+		/* 记录头 + 显式 IV 与密文是 arena 里相邻的两个 iov，
+		 * sendmsg 直接引用，不再拷贝到 tx_outbuf。 */
+		for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
+			r = zxsec_rl_seal_wire(g->rl, 1, &in, 1, wire, 1,
+					       &nw, NULL);
+			if (r != -EBUSY)
+				break;
+			usleep(ZXSEC_GLUE_BUSY_USLEEP);
+		}
+		if (r) {
+			vpn_progress(vpninfo, PRG_ERR,
+				     _("ZXSEC: DTLS seal failed: %s\n"), strerror(-r));
+			return -EIO;
+		}
+		iov[0] = wire[0].hdr;
+		iov[1] = wire[0].body;
+		memset(&msg, 0, sizeof(msg));
+		msg.msg_iov = iov;
+		msg.msg_iovlen = 2;
+		r = (int)sendmsg(vpninfo->dtls_fd, &msg, MSG_DONTWAIT);
+	} else {
+		/* 复用批量路径的堆缓冲：单包写（DPD/keepalive）与批量写都在主循环
+		 * 里串行调用，不会重入；栈上不再放 1700B。 */
+		if (!outbuf) {
+			vpn_progress(vpninfo, PRG_ERR, _("ZXSEC: tx buffer unavailable\n"));
+			return -EIO;
+		}
+		for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
+			r = zxsec_rl_seal(g->rl, 1, &in, 1, outbuf, outcap, &outlen,
+					  dgram, 1, &nd);
+			if (r != -EBUSY)
+				break;
+			usleep(ZXSEC_GLUE_BUSY_USLEEP);
+		}
+		if (r) {
+			vpn_progress(vpninfo, PRG_ERR,
+				     _("ZXSEC: DTLS seal failed: %s\n"), strerror(-r));
+			return -EIO;
+		}
+		r = (int)send(vpninfo->dtls_fd, dgram[0].iov_base, dgram[0].iov_len,
+			      MSG_DONTWAIT);
 	}
-
-	for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
-		r = zxsec_rl_seal(g->rl, 1, &in, 1, outbuf, outcap, &outlen,
-				  dgram, 1, &nd);
-		if (r != -EBUSY)
-			break;
-		usleep(ZXSEC_GLUE_BUSY_USLEEP);
-	}
-	if (r) {
-		vpn_progress(vpninfo, PRG_ERR,
-			     _("ZXSEC: DTLS seal failed: %s\n"), strerror(-r));
-		return -EIO;
-	}
-	r = (int)send(vpninfo->dtls_fd, dgram[0].iov_base, dgram[0].iov_len,
-		      MSG_DONTWAIT);
 	if (r < 0) {
 		if (errno == EAGAIN || errno == EWOULDBLOCK) {
 			monitor_write_fd(vpninfo, dtls);
@@ -799,15 +879,16 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
 	struct zxsec_glue *g = &g_zx;
 	struct pkt *pkts[RX_RECS];
 	struct iovec in[RX_RECS], dgram[RX_RECS];
+	struct zxrec_wire wire[RX_RECS];
 	struct mmsghdr msg[RX_RECS];
 	uint8_t *outbuf = g->tx_outbuf;
 	size_t outcap = RX_RECS * RX_BUF;
 	size_t outlen = 0;
-	int np = 0, n_dgrams = 0, sent, r;
+	int np = 0, n_dgrams = 0, n_wire = 0, sent, r;
 
 	if (vpninfo->dtls_compr)
 		return -ENOSYS;
-	if (!outbuf)
+	if (!g->tx_iov && !outbuf)
 		return -ENOMEM;
 
 	while (vpninfo->outgoing_queue.head && np < RX_RECS) {
@@ -826,8 +907,12 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
 	/* NPU 忙时重试：in[] 与 pkts[] 全部保持有效，无需 requeue。
 	 * record 层已做短退避，这里只兜底极少数持续忙的情况。 */
 	for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
-		r = zxsec_rl_seal(g->rl, 1, in, np, outbuf, outcap, &outlen,
-				  dgram, np, &n_dgrams);
+		if (g->tx_iov)
+			r = zxsec_rl_seal_wire(g->rl, 1, in, np, wire, RX_RECS,
+					       &n_wire, NULL);
+		else
+			r = zxsec_rl_seal(g->rl, 1, in, np, outbuf, outcap, &outlen,
+					  dgram, np, &n_dgrams);
 		if (r != -EBUSY)
 			break;
 		usleep(ZXSEC_GLUE_BUSY_USLEEP);
@@ -843,9 +928,17 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
 	}
 
 	memset(msg, 0, sizeof(msg));
-	for (int i = 0; i < n_dgrams; i++) {
-		msg[i].msg_hdr.msg_iov = &dgram[i];
-		msg[i].msg_hdr.msg_iovlen = 1;
+	if (g->tx_iov) {
+		for (int i = 0; i < n_wire; i++) {
+			msg[i].msg_hdr.msg_iov = &wire[i].hdr;
+			msg[i].msg_hdr.msg_iovlen = 2;
+		}
+		n_dgrams = n_wire;
+	} else {
+		for (int i = 0; i < n_dgrams; i++) {
+			msg[i].msg_hdr.msg_iov = &dgram[i];
+			msg[i].msg_hdr.msg_iovlen = 1;
+		}
 	}
 
 	sent = sendmmsg(vpninfo->dtls_fd, msg, (unsigned int)n_dgrams,
@@ -912,6 +1005,8 @@ void zxsec_glue_tls_unbind(struct openconnect_info *vpninfo)
 	g_zx.tls_tx_len = g_zx.tls_tx_off = g_zx.tls_tx_done = 0;
 	g_zx.tls_tx_plen = 0;
 	g_zx.tls_tx_batch = 0;
+	g_zx.tls_tx_niov = 0;
+	g_zx.tls_tx_wire_len = 0;
 	zxsec_wipe_pending(&g_zx.pend[0]);
 	zxsec_wipe_pending(&g_zx.pend[1]);
 	g_zx.pend[0].have = g_zx.pend[1].have = 0;
@@ -927,6 +1022,8 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 	int is13;
 
 	g_zx.vpninfo = vpninfo;
+	g_zx.tx_iov = zxrec_env_on("ZXREC_TX_IOV");
+	g_zx.rx_split = zxrec_env_on("ZXREC_RX_SPLIT");
 	g_zx.tls_active = 0;
 	g_zx.tls_key[0] = g_zx.tls_key[1] = 0;
 	g_zx.tls13 = 0;
@@ -954,6 +1051,13 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 			     ZXSEC_DEV_SEC);
 		return;
 	}
+	/* RX_SPLIT：写方向用独立 arena，seal 才不会覆盖尚未读完的明文槽 */
+	if (g_zx.rx_split && !g_zx.tls_wrl && zxsec_rl_init(&g_zx.tls_wrl)) {
+		vpn_progress(vpninfo, PRG_ERR,
+			     _("ZXSEC: cannot open %s for CSTP TX arena, split disabled\n"),
+			     ZXSEC_DEV_SEC);
+		g_zx.rx_split = 0;
+	}
 
 	/* 两个方向的 pend 必须是同一个 TLS 版本（一次连接不可能混用） */
 	is13 = g_zx.pend[0].tls13 || g_zx.pend[1].tls13;
@@ -967,15 +1071,17 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 
 	for (int dir = 0; dir < 2; dir++) {
 		struct zxsec_pending_key *p = &g_zx.pend[dir];
+		struct zxsec_rl *kr = (dir == 1 && g_zx.rx_split)
+			? g_zx.tls_wrl : g_zx.tls_rl;
 		int r;
 
 		if (!p->have || p->ssl != ssl)
 			continue;
 		if (p->tls13)
-			r = zxsec_rl_set_key13(g_zx.tls_rl, dir, p->key,
+			r = zxsec_rl_set_key13(kr, dir, p->key,
 					       p->keylen, p->iv13);
 		else
-			r = zxsec_rl_set_key(g_zx.tls_rl, dir, p->key,
+			r = zxsec_rl_set_key(kr, dir, p->key,
 					     p->keylen, p->salt, 0, 0);
 		if (r) {
 			vpn_progress(vpninfo, PRG_ERR,
@@ -1058,7 +1164,8 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 		if (oc_zxsec_gnutls_get_seq) {
 			uint64_t wseq = 0;
 			if (oc_zxsec_gnutls_get_seq(ssl, NULL, &wseq) == 0)
-				zxsec_rl_set_seq(g_zx.tls_rl, 1, wseq);
+				zxsec_rl_set_seq(g_zx.rx_split ? g_zx.tls_wrl
+							       : g_zx.tls_rl, 1, wseq);
 		}
 	}
 #endif
@@ -1088,6 +1195,39 @@ static int cstp_write_full(int fd, const uint8_t *p, size_t len)
 		off += (size_t)n;
 	}
 	return (int)len;
+}
+
+/* 非阻塞 writev：跳过已经写掉的 skip 字节，返回本次新写出的字节数。
+ * 0 = 一个字节都没写就 EAGAIN；-1 = 错误。 */
+static int cstp_writev_at(int fd, struct iovec *iov, int niov, size_t skip)
+{
+	struct iovec tmp[ZXREC_MAX_BATCH * 2];
+	int i, n = 0;
+
+	for (i = 0; i < niov && i < ZXREC_MAX_BATCH * 2; i++) {
+		if (skip >= iov[i].iov_len) {
+			skip -= iov[i].iov_len;
+			continue;
+		}
+		tmp[n] = iov[i];
+		tmp[n].iov_base = (uint8_t *)iov[i].iov_base + skip;
+		tmp[n].iov_len -= skip;
+		n++;
+		skip = 0;
+	}
+	if (!n)
+		return 0;
+	for (;;) {
+		ssize_t w = writev(fd, tmp, n);
+
+		if (w > 0)
+			return (int)w;
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			return 0;
+		return -1;
+	}
 }
 
 /* 非阻塞读一次进 rxbuf（顺带把残留移到头部）。
@@ -1156,7 +1296,13 @@ have_plain:
 
 		if (n > (size_t)maxlen)
 			n = (size_t)maxlen;
-		memcpy(buf, g->tls_plbuf + g->tls_pl_off[i] + g->tls_pl_pos[i], n);
+		{
+			const uint8_t *src = g->rx_split
+				? g->tls_pl_ptr[i] + g->tls_pl_pos[i]
+				: g->tls_plbuf + g->tls_pl_off[i] + g->tls_pl_pos[i];
+
+			memcpy(buf, src, n);
+		}
 		g->tls_pl_pos[i] += n;
 		if (g->tls_pl_pos[i] >= g->tls_pl_len[i])
 			g->tls_pl_idx++;
@@ -1219,19 +1365,27 @@ have_plain:
 					return -EIO;
 				}
 				for (i = 0; i < nrecs; i++) {
-					if (outlen[i] < 0
-					    || off + (size_t)outlen[i] > CSTP_PLBUF) {
+					if (outlen[i] < 0 ||
+					    (!g->rx_split &&
+					     off + (size_t)outlen[i] > CSTP_PLBUF)) {
 						vpn_progress(vpninfo, PRG_ERR,
 							     _("ZXSEC: CSTP plaintext %d out of range\n"),
 							     outlen[i]);
 						return -EIO;
 					}
-					memcpy(g->tls_plbuf + off, out[i].iov_base,
-					       outlen[i]);
-					g->tls_pl_off[i] = off;
+					if (g->rx_split) {
+						/* 写方向用的是另一块 arena，解密槽在本批
+						 * 明文读完前不会被覆盖，直接引用即可。 */
+						g->tls_pl_ptr[i] = out[i].iov_base;
+						g->tls_pl_off[i] = 0;
+					} else {
+						memcpy(g->tls_plbuf + off, out[i].iov_base,
+						       outlen[i]);
+						g->tls_pl_off[i] = off;
+						off += (size_t)outlen[i];
+					}
 					g->tls_pl_len[i] = (size_t)outlen[i];
 					g->tls_pl_pos[i] = 0;
-					off += (size_t)outlen[i];
 				}
 				/* TLS1.3：解密后才知道真实类型。KeyUpdate 等
 				 * post-handshake 消息不受支持（换 key 没法跟，
@@ -1322,13 +1476,54 @@ static int cstp_gather(struct openconnect_info *vpninfo, uint8_t *dst,
 	return n - start;
 }
 
+/* TX_IOV 版：iov 直接指向 pkt 里的 CSTP 头 + payload，不 memcpy 到 tls_agg。
+ * pkt 的所有权交给调用方：seal 成功后 free，失败时逆序 requeue。 */
+static int cstp_gather_iov(struct openconnect_info *vpninfo,
+			   struct iovec *iov, int n,
+			   struct pkt **pkts, int max_pkts)
+{
+	int start = n;
+
+	while (n < ZXREC_MAX_BATCH && n - start < max_pkts) {
+		struct pkt *p = dequeue_packet(&vpninfo->outgoing_queue);
+
+		if (!p)
+			break;
+		p->cstp.hdr[0] = 'S';
+		p->cstp.hdr[1] = 'T';
+		p->cstp.hdr[2] = 'F';
+		p->cstp.hdr[3] = 1;
+		p->cstp.hdr[4] = (unsigned char)(p->len >> 8);
+		p->cstp.hdr[5] = (unsigned char)p->len;
+		p->cstp.hdr[6] = AC_PKT_DATA;
+		p->cstp.hdr[7] = 0;
+		iov[n].iov_base = p->cstp.hdr;
+		iov[n].iov_len  = (size_t)p->len + 8;
+		pkts[n - start] = p;
+		n++;
+	}
+	return n - start;
+}
+
 /* 已封装数据尽量写出去：1=写完，0=还没写完，-1=错误 */
 static int cstp_drain(struct openconnect_info *vpninfo)
 {
 	struct zxsec_glue *g = &g_zx;
-	int r = cstp_write_full(vpninfo->ssl_fd, g->tls_txbuf + g->tls_tx_off,
-				g->tls_tx_len - g->tls_tx_off);
+	int r;
 
+	if (g->tx_iov && g->tls_tx_niov) {
+		r = cstp_writev_at(vpninfo->ssl_fd, g->tls_tx_wire,
+				   g->tls_tx_niov, g->tls_tx_off);
+		if (r < 0) {
+			vpn_progress(vpninfo, PRG_ERR,
+				     _("ZXSEC: CSTP writev failed: %s\n"), strerror(errno));
+			return -1;
+		}
+		g->tls_tx_off += (size_t)r;
+		return g->tls_tx_off >= g->tls_tx_wire_len;
+	}
+	r = cstp_write_full(vpninfo->ssl_fd, g->tls_txbuf + g->tls_tx_off,
+			    g->tls_tx_len - g->tls_tx_off);
 	if (r < 0) {
 		vpn_progress(vpninfo, PRG_ERR,
 			     _("ZXSEC: CSTP write failed: %s\n"), strerror(errno));
@@ -1345,6 +1540,8 @@ static void cstp_tx_reset(void)
 	g->tls_tx_len = g->tls_tx_off = g->tls_tx_done = 0;
 	g->tls_tx_plen = 0;
 	g->tls_tx_batch = 0;
+	g->tls_tx_niov = 0;
+	g->tls_tx_wire_len = 0;
 }
 
 /* 返回约定与 ssl_nonblock_write 一致：成功返回 len；0（-EAGAIN）= 暂时写不动
@@ -1366,7 +1563,7 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 		return -EIO;
 	}
 
-	if (g->tls_tx_len) {			/* 上一轮封好的还没写完 */
+	if (g->tls_tx_len || g->tls_tx_niov) {	/* 上一轮封好的还没写完 */
 		if (g->tls_tx_plen != len) {
 			vpn_progress(vpninfo, PRG_ERR,
 				     _("ZXSEC: CSTP pending record %d vs new write %d\n"),
@@ -1379,7 +1576,8 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 		if (!r) {
 			if (dbg)
 				fprintf(stderr, "[cstp] tx partial %zu/%zu\n",
-					g->tls_tx_off, g->tls_tx_len);
+					g->tls_tx_off,
+					g->tx_iov ? g->tls_tx_wire_len : g->tls_tx_len);
 			return -EAGAIN;		/* 续写不重封 */
 		}
 		if (g->tls_tx_batch) {		/* 这一批就覆盖了整个调用 */
@@ -1390,17 +1588,21 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 		}
 		done = g->tls_tx_done;
 		g->tls_tx_len = g->tls_tx_off = 0;
+		g->tls_tx_niov = 0;
+		g->tls_tx_wire_len = 0;
 	}
 
 	while (done < (size_t)len) {
 		struct iovec iov[ZXREC_MAX_BATCH];
+		struct pkt *gathered[ZXREC_MAX_BATCH];
+		struct zxrec_wire wire[ZXREC_MAX_BATCH];
+		struct zxsec_rl *wrl = g->rx_split ? g->tls_wrl : g->tls_rl;
 		size_t round = (size_t)len - done;
 		size_t total, outlen = 0;
-		int nchunk = 0, is_frame;
+		int nchunk = 0, n_gathered = 0, n_wire = 0, is_frame;
 
 		if (round > CSTP_AGGMAX)
 			round = CSTP_AGGMAX;
-		memcpy(g->tls_agg, (uint8_t *)buf + done, round);
 		total = round;
 
 		/* 调用者写的是 CSTP 帧（'S','T','F',1）：每帧一条记录 */
@@ -1409,46 +1611,92 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 			    ((uint8_t *)buf)[done + 2] == 'F' &&
 			    ((uint8_t *)buf)[done + 3] == 1);
 
-		if (is_frame) {
-			iov[0].iov_base = g->tls_agg;
-			iov[0].iov_len = round;
-			nchunk = 1;
-			/* 队列里还有就继续取，多条记录一次 ioctl 封出来。
-			 * 服务端要求 record == 一个 CSTP 帧，所以不能并记录。 */
-			if (done + round == (size_t)len && !vpninfo->cstp_compr &&
-			    !getenv("ZXSEC_NO_TXAGG"))
-				nchunk += cstp_gather(vpninfo, g->tls_agg + round,
-						      CSTP_AGGMAX - round,
-						      iov, nchunk);
-		} else {
-			/* HTTP CONNECT / 认证请求：按 16K 明文切块 */
-			while (nchunk < ZXREC_MAX_BATCH &&
-			       (size_t)nchunk * CSTP_MAX_PLAIN < total) {
-				size_t off = (size_t)nchunk * CSTP_MAX_PLAIN;
-				size_t cl = total - off;
+		if (g->tx_iov) {
+			/* 调用方的 buf 直接当 seal 输入，不再先进 tls_agg */
+			if (is_frame) {
+				iov[0].iov_base = (uint8_t *)buf + done;
+				iov[0].iov_len = round;
+				nchunk = 1;
+				if (done + round == (size_t)len &&
+				    !vpninfo->cstp_compr && !getenv("ZXSEC_NO_TXAGG"))
+					n_gathered = cstp_gather_iov(vpninfo, iov, 1,
+								     gathered,
+								     ZXREC_MAX_BATCH - 1),
+					nchunk += n_gathered;
+			} else {
+				/* HTTP CONNECT / 认证请求：按 16K 明文切块 */
+				while (nchunk < ZXREC_MAX_BATCH &&
+				       (size_t)nchunk * CSTP_MAX_PLAIN < total) {
+					size_t off = (size_t)nchunk * CSTP_MAX_PLAIN;
+					size_t cl = total - off;
 
-				if (cl > CSTP_MAX_PLAIN)
-					cl = CSTP_MAX_PLAIN;
-				iov[nchunk].iov_base = g->tls_agg + off;
-				iov[nchunk].iov_len = cl;
-				nchunk++;
+					if (cl > CSTP_MAX_PLAIN)
+						cl = CSTP_MAX_PLAIN;
+					iov[nchunk].iov_base = (uint8_t *)buf + done + off;
+					iov[nchunk].iov_len = cl;
+					nchunk++;
+				}
+			}
+		} else {
+			memcpy(g->tls_agg, (uint8_t *)buf + done, round);
+			if (is_frame) {
+				iov[0].iov_base = g->tls_agg;
+				iov[0].iov_len = round;
+				nchunk = 1;
+				if (done + round == (size_t)len && !vpninfo->cstp_compr &&
+				    !getenv("ZXSEC_NO_TXAGG"))
+					nchunk += cstp_gather(vpninfo, g->tls_agg + round,
+							      CSTP_AGGMAX - round,
+							      iov, nchunk);
+			} else {
+				while (nchunk < ZXREC_MAX_BATCH &&
+				       (size_t)nchunk * CSTP_MAX_PLAIN < total) {
+					size_t off = (size_t)nchunk * CSTP_MAX_PLAIN;
+					size_t cl = total - off;
+
+					if (cl > CSTP_MAX_PLAIN)
+						cl = CSTP_MAX_PLAIN;
+					iov[nchunk].iov_base = g->tls_agg + off;
+					iov[nchunk].iov_len = cl;
+					nchunk++;
+				}
 			}
 		}
 
 		for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
-			r = zxsec_rl_seal(g->tls_rl, 0, iov, nchunk,
-					  g->tls_txbuf, CSTP_TXBUF,
-					  &outlen, NULL, 0, NULL);
+			if (g->tx_iov)
+				r = zxsec_rl_seal_wire(wrl, 0, iov, nchunk,
+						       wire, ZXREC_MAX_BATCH,
+						       &n_wire, &outlen);
+			else
+				r = zxsec_rl_seal(g->tls_rl, 0, iov, nchunk,
+						  g->tls_txbuf, CSTP_TXBUF,
+						  &outlen, NULL, 0, NULL);
 			if (r != -EBUSY)
 				break;
 			usleep(ZXSEC_GLUE_BUSY_USLEEP);
 		}
 		if (r) {
+			if (g->tx_iov) {
+				for (int i = n_gathered - 1; i >= 0; i--)
+					requeue_packet(&vpninfo->outgoing_queue,
+						       gathered[i]);
+			}
 			vpn_progress(vpninfo, PRG_ERR,
 				     _("ZXSEC: CSTP seal failed: %s\n"), strerror(-r));
 			return -EIO;
 		}
-		g->tls_tx_len = outlen;
+		if (g->tx_iov) {
+			for (int i = 0; i < n_gathered; i++)
+				free_pkt(vpninfo, gathered[i]);
+			/* struct zxrec_wire 就是两个 iovec，按 iov 数组存 */
+			memcpy(g->tls_tx_wire, wire,
+			       (size_t)n_wire * 2 * sizeof(struct iovec));
+			g->tls_tx_niov = n_wire * 2;
+			g->tls_tx_wire_len = outlen;
+		} else {
+			g->tls_tx_len = outlen;
+		}
 		g->tls_tx_off = 0;
 		g->tls_tx_done = done + round;
 		g->tls_tx_plen = len;
@@ -1470,6 +1718,8 @@ int zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len)
 		}
 		done = g->tls_tx_done;
 		g->tls_tx_len = g->tls_tx_off = 0;
+		g->tls_tx_niov = 0;
+		g->tls_tx_wire_len = 0;
 	}
 
 	cstp_tx_reset();

@@ -409,3 +409,27 @@ ZXSEC_DISABLE=1 openconnect ...
 6. 双后端编译 + 符号验证（`readelf -sW openconnect | grep -c zxsec_`）+ 实机
    A/B（`ZXSEC_DISABLE=1` 基线、30Mbps 定速），全部通过后再提交「我们的改动」commit；
    由于重写历史，推送用 `git push --force-with-lease`。
+
+## 减少用户态拷贝（实验路径）
+
+`zxsec-record.c` / `zxsec-glue.c` 里新增了四条路径，默认开启；任一项设成 `0`
+即回到原来的拷贝路径，方便逐项 A/B：
+
+| 环境变量 | 作用 | 关掉后的行为 |
+|---|---|---|
+| `ZXREC_TX_IOV` | DTLS `sendmmsg` / CSTP `writev` 直接引用 arena 里的线上记录，删掉 `tx_outbuf` / `tls_txbuf` 拷贝 | 写回连续输出缓冲再发 |
+| `ZXREC_RX_SPLIT` | CSTP 写方向使用独立 arena，解密明文保留在 RX 槽，删掉 `tls_plbuf` 暂存拷贝 | 拷进 `tls_plbuf` |
+| `ZXREC_RX_ARENA` | DTLS `recvmmsg` 直接收到 arena 槽，删掉 `rxbuf → arena` 拷贝 | 先收到 `rxbuf` 再拷入 arena |
+
+线上记录头写在槽内 `[16..36]` 的前缀里（AAD 仍在 `[0..127]`），密文仍在
+`slot + 128`；因此两个 iov 就能描述一条记录，不需要连续输出缓冲。
+
+限制与注意：
+
+- `ZXREC_RX_SPLIT=1` 会多开一个 `/dev/zx279133-sec` fd 与第二块 arena；
+  建议 `ZXREC_TX_IOV=1` 时保持 `RX_SPLIT=1`，否则 CSTP 非阻塞续写期间 TX 槽
+  可能被 RX 解密覆盖。
+- 同一条 DTLS 数据报里含多条应用记录时，记录落在同一个槽内、AAD 会互相覆盖；
+  这批会自动退回拷贝路径逐条分槽，不需要手工关闭开关。
+- 四项都只减少用户态 `memcpy`，不改变线上格式，也不碰 `SUBMIT_BATCH` 的次数；
+  验证方式仍是 30Mbps 定速 A/B + `pd1_hw_fifo.enq` + 双后端编译。

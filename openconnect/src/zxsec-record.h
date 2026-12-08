@@ -32,14 +32,25 @@
 #define ZXREC_AAD13_LEN   5       /* TLS1.3: AAD 就是 5B 记录头 */
 #define ZXREC_TLS_HDR_LEN 5
 #define ZXREC_DTLS_HDR_LEN 13
+#define ZXREC_AAD_OFF     128     /* 槽内 AAD 与数据的分界（驱动约定） */
 /* 一条 TLS1.2 AEAD 记录的固定开销：5B 头 + 8B 显式 nonce + 16B tag */
 #define ZXREC_OVERHEAD    (ZXREC_TLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN + ZXREC_TAG_LEN)
 
 struct zxsec_rl;
 
+/* 发送方向的一条线上记录：两个 iov 都指向 arena 槽，可直接交给
+ * sendmmsg/writev，不再需要把密文拷到调用方的连续输出缓冲。 */
+struct zxrec_wire {
+	struct iovec hdr;   /* 记录头 +（TLS1.2/DTLS）8B 显式 IV */
+	struct iovec body;  /* 密文 + tag，位于 slot + ZXREC_AAD_OFF */
+};
+
 /* 打开设备 + mmap arena。失败返回负 errno。 */
 int  zxsec_rl_init(struct zxsec_rl **out);
 void zxsec_rl_close(struct zxsec_rl *rl);
+
+/* 取 arena 基址与槽步长；供 recvmmsg 直接收到槽内。 */
+uint8_t *zxsec_rl_arena(struct zxsec_rl *rl, uint32_t *slot_size);
 
 /*
  * 安装记录密钥（来自 libssl t1_enc.c 钩子 oc_zxsec_on_keys）。
@@ -81,6 +92,13 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
                   uint8_t *out, size_t outcap, size_t *outlen,
                   struct iovec *dgram_out, int max_dgrams, int *n_dgrams);
 
+/* 与 zxsec_rl_seal 相同的加密语义，但不拷到 out：wire[i] 直接指向
+ * arena 槽里的线上记录（2 个 iov/条），n_wire 返回条数。 */
+int zxsec_rl_seal_wire(struct zxsec_rl *rl, int is_dtls,
+                       const struct iovec *in, int n,
+                       struct zxrec_wire *wire, int max_wire,
+                       int *n_wire, size_t *wire_len);
+
 /*
  * 批量解密（DTLS）：in[i] = 一个 UDP 数据报（= 一条 DTLS 记录）。
  *   out[i]/out_lens[i] = 明文（不含 1 字节 AC_PKT 类型头，那是记录外层的
@@ -89,7 +107,8 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
  */
 int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                        const struct iovec *in, int n,
-                       struct iovec *out, int *out_lens, uint8_t *types);
+                       struct iovec *out, int *out_lens, uint8_t *types,
+                       int input_in_arena);
 
 /*
  * 批量解密（CSTP/TLS）：in = 连续字节流切片（已按 5B 记录头切好，
