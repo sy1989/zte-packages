@@ -22,7 +22,9 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/time.h>
 #include <time.h>
@@ -161,6 +163,43 @@ static const char *zxsec_stats_path(void)
 /* CSTP/TCP：记录上限 16K 明文，但 TCP 一次 read 可能带回多条记录 */
 #define CSTP_MAX_PLAIN 16384
 #define CSTP_RXBUF  (64 * 1024)
+
+/*
+ * USER_PTR_DATA：接收缓冲区换成 hugetlb，让驱动 pin 之后硬件直接读写它，
+ * 省掉“read() 到用户缓冲 → memcpy 到 arena”里的那一次拷贝。
+ * 需要物理连续，所以只能用大页；没有预留 hugetlb 时自动退回 malloc + arena。
+ */
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC     0x0001U
+#endif
+#ifndef MFD_HUGETLB
+#define MFD_HUGETLB     0x0004U
+#endif
+#define ZXSEC_MFD_HUGE_2MB  (21U << 26)
+#define ZXSEC_HUGE_SIZE     (2U * 1024U * 1024U)
+
+/* 返回映射基址，*len 为实际长度；失败返回 NULL。 */
+static uint8_t *zxsec_alloc_huge(size_t *len)
+{
+    void *p;
+    int fd;
+
+    fd = (int)syscall(SYS_memfd_create, "zxsec-rx",
+                      MFD_CLOEXEC | MFD_HUGETLB | ZXSEC_MFD_HUGE_2MB);
+    if (fd < 0)
+        return NULL;
+    if (ftruncate(fd, (off_t)ZXSEC_HUGE_SIZE)) {
+        close(fd);
+        return NULL;
+    }
+    p = mmap(NULL, ZXSEC_HUGE_SIZE, PROT_READ | PROT_WRITE,
+             MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED)
+        return NULL;
+    *len = ZXSEC_HUGE_SIZE;
+    return (uint8_t *)p;
+}
 #define CSTP_MAXREC (CSTP_MAX_PLAIN + ZXREC_OVERHEAD)
 #define CSTP_PLBUF  (272 * 1024)   /* 一批最多 16 条 × 16K 明文 */
 #define CSTP_AGGMAX (32 * 1024)    /* 上行一批最多攒 32KB（≤16 帧，每帧一条记录） */
@@ -222,6 +261,10 @@ struct zxsec_glue {
 	/* CSTP 接收：记录缓冲 + 当前记录的明文（arena 槽会被下一次 seal 覆盖，
 	 * 必须拷出来） */
 	uint8_t *tls_rxbuf;
+	size_t tls_rxbuf_cap;              /* tls_rxbuf 实际可读入的字节数 */
+	int tls_rxbuf_huge;                /* 1 = hugetlb 映射，munmap 释放 */
+	int userptr;                       /* ZXSEC_USERPTR：允许走原地解密 */
+	int userptr_ok;                    /* 1 可用 / 0 未定 / -1 已降级 */
 	size_t tls_rxoff, tls_rxlen;
 	uint8_t *tls_plbuf;
 	int tls_pl_n, tls_pl_idx;                       /* 已解密的记录队列 */
@@ -264,6 +307,8 @@ struct zxsec_glue {
 	unsigned long long st_cstp_tx_pkts, st_cstp_tx_bytes;
 	unsigned long long st_cstp_rx_pkts, st_cstp_rx_bytes;
 	unsigned long st_dtls_busy, st_cstp_busy;  /* glue 层 EBUSY 重试次数 */
+	unsigned long st_userptr_ok;               /* 原地解密成功批次数 */
+	unsigned long st_userptr_fb;               /* 原地解密降级次数 */
 	long long st_last_ms;              /* 上次 dump 的 CLOCK_MONOTONIC ms */
 	long long st_boot_ms;              /* 统计起点（首次 dump 时确定） */
 	int st_seq;                        /* dump 序号 */
@@ -344,7 +389,9 @@ static void zxsec_stats_maybe_dump(void)
 		"cstp_open_ops=%lu\n"
 		"cstp_batches=%lu\n"
 		"dtls_busy=%lu\n"
-		"cstp_busy=%lu\n",
+		"cstp_busy=%lu\n"
+		"userptr_ok=%lu\n"
+		"userptr_fb=%lu\n",
 		++g->st_seq, now - g->st_boot_ms,
 		g->st_dtls_tx_pkts, g->st_dtls_tx_bytes,
 		g->st_dtls_rx_pkts, g->st_dtls_rx_bytes,
@@ -353,7 +400,8 @@ static void zxsec_stats_maybe_dump(void)
 		d_seal, d_open, d_bat,
 		t_seal + w_seal, t_open + w_open, t_bat + w_bat,
 		d_busy + g->st_dtls_busy,
-		t_busy + w_busy + g->st_cstp_busy);
+		t_busy + w_busy + g->st_cstp_busy,
+		g->st_userptr_ok, g->st_userptr_fb);
 	fclose(f);
 	rename(tmp, stats_path);
 }
@@ -1252,8 +1300,30 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 	if (!ssl || getenv("ZXSEC_DISABLE"))
 		return;
 
-	if (!g_zx.tls_rxbuf)
-		g_zx.tls_rxbuf = malloc(CSTP_RXBUF);
+	g_zx.userptr = zxrec_env_on("ZXSEC_USERPTR");
+	g_zx.userptr_ok = 0;
+	if (!g_zx.tls_rxbuf) {
+		size_t cap = 0;
+
+		if (g_zx.userptr)
+			g_zx.tls_rxbuf = zxsec_alloc_huge(&cap);
+		if (g_zx.tls_rxbuf) {
+			/* 尾部留 64 KiB：单条记录最大 16 KiB，这样任何一条都
+			 * 不会跨 2 MiB 大页边界，物理连续性才有保证。 */
+			g_zx.tls_rxbuf_huge = 1;
+			g_zx.tls_rxbuf_cap = cap > 65536 ? cap - 65536 : cap;
+		} else {
+			/* 没预留 hugetlb：原地解密用不了，退回普通缓冲 */
+			g_zx.userptr = 0;
+			g_zx.userptr_ok = -1;
+			g_zx.tls_rxbuf = malloc(CSTP_RXBUF);
+			g_zx.tls_rxbuf_cap = CSTP_RXBUF;
+		}
+	}
+	/* 原地解密要求明文留在 RX 缓冲里被上层直接读走；非 split 模式会
+	 * 再 memcpy 一份到 tls_plbuf，等于把省下的拷贝又加回来。 */
+	if (g_zx.userptr && !g_zx.rx_split)
+		g_zx.rx_split = 1;
 	if (!g_zx.tls_plbuf)
 		g_zx.tls_plbuf = malloc(CSTP_PLBUF);
 	if (!g_zx.tls_txbuf)
@@ -1508,7 +1578,7 @@ static int cstp_fill(struct zxsec_glue *g, struct openconnect_info *vpninfo)
 		g->tls_rxoff = 0;
 	}
 
-	if (g->tls_rxlen >= CSTP_RXBUF) {
+	if (g->tls_rxlen >= g->tls_rxbuf_cap) {
 		vpn_progress(vpninfo, PRG_ERR,
 			     _("ZXSEC: CSTP rx buffer full without a complete record\n"));
 		return -1;
@@ -1516,7 +1586,7 @@ static int cstp_fill(struct zxsec_glue *g, struct openconnect_info *vpninfo)
 
 	for (;;) {
 		n = read(vpninfo->ssl_fd, g->tls_rxbuf + g->tls_rxlen,
-			 CSTP_RXBUF - g->tls_rxlen);
+			 g->tls_rxbuf_cap - g->tls_rxlen);
 		if (n < 0 && errno == EINTR)
 			continue;
 		break;
@@ -1719,13 +1789,33 @@ have_plain:
 				/* consumed 在解密成功后才推进，recs[] 期间保持
 				 * 有效，NPU 忙时可直接重试整批。 */
 				for (int busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
-					r = zxsec_rl_open_tls(g->tls_rl, recs, nrecs,
-							      out, outlen, types);
+					if (g->userptr && g->userptr_ok >= 0)
+						r = zxsec_rl_open_tls_va(g->tls_rl, recs,
+									 nrecs, out,
+									 outlen, types);
+					else
+						r = zxsec_rl_open_tls(g->tls_rl, recs,
+								      nrecs, out,
+								      outlen, types);
+					if (r == -EOPNOTSUPP && g->userptr_ok >= 0) {
+						/* 缓冲区跨页不连续：永久降级，
+						 * 立刻用 arena 路径重试同一批。 */
+						g->userptr_ok = -1;
+						g->st_userptr_fb++;
+						if (dbg)
+							fprintf(stderr,
+								"[cstp] userptr unavailable, fallback to arena\n");
+						continue;
+					}
 					if (r != -EBUSY)
 						break;
 					g->st_cstp_busy++;
 					usleep(ZXSEC_GLUE_BUSY_USLEEP);
 				}
+				if (!r && g->userptr && g->userptr_ok == 0)
+					g->userptr_ok = 1;
+				if (!r && g->userptr && g->userptr_ok > 0)
+					g->st_userptr_ok++;
 				if (r) {
 					vpn_progress(vpninfo, PRG_ERR,
 						     _("ZXSEC: CSTP decrypt failed: %s\n"),

@@ -133,6 +133,18 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
                       struct iovec *out, int *out_lens,
                       uint8_t *types);
 
+/*
+ * 原地解密（USER_PTR_DATA）：in[i] 指向调用方缓冲区（必须是可被驱动 pin
+ * 的物理连续内存，例如 hugetlb）里的记录，密文就地解密，不经过 arena。
+ * out[i] 指向同一缓冲区内的明文，调用方在本批明文用完前不得复用该区域。
+ * 返回 -EOPNOTSUPP 表示缓冲区无法 pin（跨页不连续 / 未配 hugetlb），
+ * 调用方应回退到 zxsec_rl_open_tls()；其余语义与它完全一致。
+ */
+int zxsec_rl_open_tls_va(struct zxsec_rl *rl,
+                         const struct iovec *in, int n,
+                         struct iovec *out, int *out_lens,
+                         uint8_t *types);
+
 /* 从连续缓冲里解析出完整记录（含头），返回消耗的字节数；
  * recs[i] 指向记录头起始。rec_n 上限 ZXREC_MAX_BATCH。
  * 遇到非 0x17 记录也照常返回（调用方决定怎么处理）。 */
