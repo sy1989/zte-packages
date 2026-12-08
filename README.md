@@ -429,7 +429,13 @@ ZXSEC_DISABLE=1 openconnect ...
 - `ZXREC_RX_SPLIT=1` 会多开一个 `/dev/zx279133-sec` fd 与第二块 arena；
   建议 `ZXREC_TX_IOV=1` 时保持 `RX_SPLIT=1`，否则 CSTP 非阻塞续写期间 TX 槽
   可能被 RX 解密覆盖。
-- 同一条 DTLS 数据报里含多条应用记录时，记录落在同一个槽内、AAD 会互相覆盖；
-  这批会自动退回拷贝路径逐条分槽，不需要手工关闭开关。
+- 同一条 DTLS 数据报里含多条应用记录时，首条留在原槽、后续记录按显式
+  `slot_ids[]` 分配到额外槽（只对额外记录拷贝一次），不会整批回退；
+  `ZXREC_RX_ARENA` 需要 arena 至少有 `2 × 16 = 32` 个槽，不足会自动关闭。
+- `ZXSEC_DEBUG` / `ZXSEC_NO_TXAGG` / `ZXSEC_STATS` / `ZXREC_SW_TAG` 在初始化时
+  缓存，热路径不再逐包 `getenv`；软件 tag 开关仍可用
+  `zxsec_rl_set_sw_tag()` 在运行时切换。
 - 四项都只减少用户态 `memcpy`，不改变线上格式，也不碰 `SUBMIT_BATCH` 的次数；
   验证方式仍是 30Mbps 定速 A/B + `pd1_hw_fifo.enq` + 双后端编译。
+- 统计文件新增 `dtls_busy` / `cstp_busy`（驱动 EBUSY 与 glue 层重试总次数），
+  同时修正 `RX_SPLIT` 下 CSTP 写方向 seal 统计未计入的问题。

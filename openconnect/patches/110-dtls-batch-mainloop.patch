@@ -18,7 +18,7 @@
  	vpn_progress(vpninfo, PRG_DEBUG,
  		     _("DTLS initialised. DPD %d, Keepalive %d\n"),
  		     vpninfo->dtls_times.dpd, vpninfo->dtls_times.keepalive);
-@@ -268,6 +272,67 @@
+@@ -268,6 +272,69 @@
  	/* Nothing to do here for Cisco DTLS as it is preauthenticated */
  	if (vpninfo->dtls_state == DTLS_CONNECTED)
  		vpninfo->dtls_state = DTLS_ESTABLISHED;
@@ -27,6 +27,8 @@
 +	 * 失败（含非 app 记录）→ 与原版一致走 dtls_reconnect。 */
 +	if (vpninfo->zxsec_dtls_active) {
 +		int r = 0;
++		time_t now = time(NULL);
++
 +		while (readable) {
 +			int len = MAX(16384, vpninfo->ip_info.mtu);
 +			unsigned char *buf;
@@ -54,7 +56,7 @@
 +				}
 +				break;
 +			}
-+			vpninfo->dtls_times.last_rx = time(NULL);
++			vpninfo->dtls_times.last_rx = now;
 +			switch (buf[0]) {
 +			case AC_PKT_DATA:
 +				vpninfo->dtls_pkt->len = len - 1;

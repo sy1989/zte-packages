@@ -51,6 +51,7 @@ void zxsec_rl_close(struct zxsec_rl *rl);
 
 /* 取 arena 基址与槽步长；供 recvmmsg 直接收到槽内。 */
 uint8_t *zxsec_rl_arena(struct zxsec_rl *rl, uint32_t *slot_size);
+uint32_t zxsec_rl_nslots(struct zxsec_rl *rl);
 
 /*
  * 安装记录密钥（来自 libssl t1_enc.c 钩子 oc_zxsec_on_keys）。
@@ -105,10 +106,16 @@ int zxsec_rl_seal_wire(struct zxsec_rl *rl, int is_dtls,
  *   openconnect 约定，由调用方自己处理）；types[i] = 记录类型（0x17 才是数据）。
  * 返回 0；某条记录 tag 校验失败返回 -EBADMSG（调用方应断链重连）。
  */
+/* slot_ids[i]：这条记录使用的 arena 槽起始偏移。input_in_arena=1 时，
+ * 若记录头已在 slot_ids[i]+ZXREC_AAD_OFF 就原地解密；否则拷入该槽。
+ * 同一 UDP 数据报里的第 2+ 条记录必须分配独立槽，避免 AAD 互相覆盖。 */
 int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                        const struct iovec *in, int n,
                        struct iovec *out, int *out_lens, uint8_t *types,
-                       int input_in_arena);
+                       const uint32_t *slot_ids, int input_in_arena);
+
+/* 软件 tag 校验开关：默认由 ZXREC_SW_TAG 决定；selftest 可运行时切换。 */
+void zxsec_rl_set_sw_tag(struct zxsec_rl *rl, int on);
 
 /*
  * 批量解密（CSTP/TLS）：in = 连续字节流切片（已按 5B 记录头切好，
@@ -135,6 +142,7 @@ int zxsec_rl_stream_parse(const uint8_t *buf, size_t len,
 
 /* 调试统计 */
 void zxsec_rl_stats(struct zxsec_rl *rl, unsigned long *seal_ops,
-                    unsigned long *open_ops, unsigned long *batches);
+                    unsigned long *open_ops, unsigned long *batches,
+                    unsigned long *busy_retries);
 
 #endif /* ZXSEC_RECORD_H */
