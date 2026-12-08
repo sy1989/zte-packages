@@ -375,6 +375,31 @@ ZXSEC_DISABLE=1 openconnect ...
 
 设置后 CSTP/DTLS 都不会打印 `batch record layer ENABLED`，`pd1_hw_fifo.enq` 不增长；这条已实机确认。
 
+### 先量化：zxsec-arena-bench
+
+继续优化拷贝之前，先用 `openconnect/tests/zxsec-arena-bench.c` 把三个数测出来。
+它不进包，只是源码，用 SDK 的交叉编译器单独构建：
+
+```sh
+$CC -O2 -Wall -Wextra -std=gnu99 -Iopenconnect/src \
+    -o zxsec-arena-bench openconnect/tests/zxsec-arena-bench.c
+scp zxsec-arena-bench root@<router>:/tmp/ && ssh root@<router> /tmp/zxsec-arena-bench
+```
+
+输出四段：
+
+1. **拷贝代价**：同样长度、同样偏移，`memcpy` 从 arena（`dma_alloc_wc` 的
+   Normal-NC 映射）读 vs 从普通内存读，给出 ns、MB/s 和倍数。**这一段的倍数
+   是判断“要不要改驱动做 cached arena”的唯一依据**——如果 arena 只慢 10%~20%，
+   后面所有拷贝相关的优化都不值得做。
+2. **单条记录加解密**：1400B AES-128-GCM，16 条一批，摊销到每条。
+3. **每批固定开销**：同一批但 payload 只有 16B，几乎只剩 ioctl + 描述符。
+4. **逐条提交**：`count=1` 的对照，用来看批处理到底省了多少。
+
+决策规则：把 (2)+(3) 与 (1) 的 1400B 那一行比。若一条记录的解密 + 摊销
+ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩余 CPU 根本不在拷贝上，
+应转去做 kTLS（CSTP）或抬 MTU，而不是继续抠 `memcpy`。
+
 ## 已知限制
 
 - ZXSEC 批量记录层在 **OpenSSL 与 GnuTLS 两个后端**都生效；GnuTLS 分支依赖本仓库打了密钥钩子的 `libgnutls`。
