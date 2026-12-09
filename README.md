@@ -1,11 +1,12 @@
 # zte-packages
 
-ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按 feed 的方式组织，两个包都在仓库根目录：
+ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按 feed 的方式组织，都在仓库根目录：
 
 | 目录 | 包 | 说明 |
 |---|---|---|
 | `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次，可配到 64），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
 | `gnutls/` | `libgnutls` | GnuTLS 3.8.10，带 `_gnutls_set_keys()`（TLS1.2/DTLS1.2）与 `_tls13_set_keys()`（TLS1.3）两个密钥钩子和记录序号导出补丁；openconnect 的 GnuTLS 后端靠它把 DTLS/CSTP 记录交给 ZXSEC。 |
+| `luci-app-openconnect/` | `luci-app-openconnect` | 可选 UI。提供状态页（连接状态、ZXSEC 硬件遥测、日志）和 `luci.openconnect` 这个 rpcd 后端（status / logs / action / 证书读写）。**netifd 协议配置界面来自官方 `luci-proto-openconnect`**，本包不再自带 `protocol/openconnect.js`——两者曾各带一份同名文件，apk 不允许两个包拥有同一路径，安装直接失败。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 >
@@ -41,9 +42,20 @@ gnutls/
     ├── 010..030            # 上游 OpenWrt 补丁（未改动）
     ├── 100-zxsec-key-hook.patch  # 本项目新增：导出 TLS1.2 密钥与记录序号
     └── 110-zxsec-tls13-keyhook.patch  # 本项目新增：导出 TLS1.3 application key + 12B IV
+
+luci-app-openconnect/
+├── Makefile               # DEPENDS 含 +luci-proto-openconnect（协议 UI 由它提供）
+├── htdocs/luci-static/resources/view/openconnect/overview.js   # 状态页 + 快捷配置
+└── root/
+    ├── etc/config/openconnect-ui          # conffile
+    ├── etc/uci-defaults/99-openconnect-defaults
+    ├── usr/libexec/rpcd/luci.openconnect   # status / logs / action / 证书读写
+    └── usr/share/{luci/menu.d,rpcd/acl.d}/luci-app-openconnect.json
 ```
 
-两个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
+各包目录自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
+
+> `luci-app-openconnect` 里**没有** `htdocs/luci-static/resources/protocol/openconnect.js`。这个文件曾经存在（从官方 LuCI 派生，加了中文标签和几个高级字段），但官方 `luci-proto-openconnect` 也提供同一路径，apk 拒绝两个包拥有同一文件，装到一半就报 `trying to overwrite ... owned by luci-app-openconnect`。现在协议页用官方那份，本包只保留它调用的 `luci.openconnect` rpcd 后端和状态页。
 
 > `120` / `150` 号补丁是 OpenSSL 后端的接入点，默认后端为 GnuTLS 时它们仍会被应用（源码保持完整），只是 `configure --without-openssl` 不会编译 `openssl.c` / `openssl-dtls.c`，钩子入口自然不参与链接。
 
