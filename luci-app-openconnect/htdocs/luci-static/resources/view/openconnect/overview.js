@@ -707,8 +707,15 @@ return view.extend({
 		var map = new form.Map('network', _('OpenConnect VPN 接口'),
 			_('每个 proto=openconnect 的接口都是一条独立的客户端连接（各自的 openconnect 进程与遥测）。ZXSEC 硬件记录层在协商出 DTLS1.2 / CSTP TLS1.2+ AES-GCM 时自动接管，无需额外开关。'));
 
-		var s = map.section(form.GridSection, 'interface', _('VPN 接口'));
-		s.anonymous = true;
+		var s = map.section(form.GridSection, 'interface', _('VPN 接口'),
+			_('第一列的 Name 就是 network 里的接口名（如 vpn0、op-sg），新增时先填名字；服务器切换、证书、日志和遥测都用这个名字定位接口。'));
+		/*
+		 * 不能设成匿名 section：LuCI 的 GridSection 只对命名 section 渲染 Name 列，
+		 * 匿名时表格里看不到 network 的接口名（vpn0 / op-sg 之类），新增时也没法
+		 * 指定名字，只能由 UCI 自动编号。接口名是遥测、证书、日志和服务器切换
+		 * 共用的标识，必须显式可见、可填。
+		 */
+		s.anonymous = false;
 		s.addremove = true;
 		s.modaltitle = _('OpenConnect 接口');
 		s.filter = function(section_id) {
