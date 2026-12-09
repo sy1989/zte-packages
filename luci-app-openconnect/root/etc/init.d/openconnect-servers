@@ -13,6 +13,15 @@ service_triggers() {
 	procd_add_reload_trigger openconnect-ui
 }
 
+# 本服务没有常驻进程（start_service 为空）。rc.common 的 stop 会 procd_kill 掉
+# 整个 service 对象，连带把 openconnect-ui 的 reload 触发器一起删掉；这里重新
+# 注册一次，保证 stop 之后改配置仍然会自动 apply。
+service_stopped() {
+	procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
+	service_triggers
+	procd_close_service
+}
+
 reload_service() {
 	logger -t openconnect-servers "applying server switch config"
 	/usr/libexec/openconnect/switch apply-all

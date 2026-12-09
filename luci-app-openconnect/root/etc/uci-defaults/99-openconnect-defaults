@@ -1,14 +1,23 @@
 #!/bin/sh
-# 安装后只做：注册 ucitrack 触发器 + 迁移旧 myvpns 配置。
+# 安装后只做：启用服务（openconnect-ui 变更的 reload 触发器靠它注册）+ 迁移旧 myvpns 配置。
 # 不自动创建任何网络接口；如何添加接口见 README.md。
 
-# openconnect-ui 变更时自动应用服务器切换配置
-uci -q batch <<-EOF >/dev/null
-	delete ucitrack.@openconnect-servers[-1]
-	add ucitrack openconnect-servers
-	set ucitrack.@openconnect-servers[-1].init='openconnect-servers'
-	commit ucitrack
-EOF
+# 触发器来自 init 脚本的 service_triggers()（procd_add_reload_trigger openconnect-ui），
+# 而 procd 只在服务 start 过之后才注册它——所以必须 enable，否则开机不会注册，
+# 命令行改 openconnect-ui 不会自动 apply。
+#
+# 注意：不要再往 /etc/config/ucitrack 写。LuCI 自 24.10 起（openwrt/luci a55b601f37）
+# 已删除该配置文件，只读 /usr/share/ucitrack/*.json；而 ucitrack 又会跳过声明了
+# USE_PROCD=1 的脚本，本包属于这一类，因此这条链路完全由 procd 触发器负责。
+if [ -x /etc/init.d/openconnect-servers ]; then
+	/etc/init.d/openconnect-servers enable >/dev/null 2>&1
+fi
+
+# 清掉旧版本写进 ucitrack 的残留 section（仅升级自 23.05 及更早的系统上存在该文件）
+if [ -f /etc/config/ucitrack ]; then
+	uci -q delete ucitrack.@openconnect-servers[-1]
+	uci -q commit ucitrack
+fi
 
 # 从独立版 luci-app-myvpns 迁移已有服务器列表（只搬不存在的 section）
 if [ -f /etc/config/myvpns ]; then

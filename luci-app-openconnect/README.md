@@ -81,7 +81,7 @@ uci commit openconnect-ui
 - 若在官方「网络 → 接口」页（`luci-proto-openconnect`）或命令行改过 `uri`，页面打开时会以接口实际连接的地址为准并并入服务器列表，不会被 `openconnect-ui` 里过期的 `servername_selected` 覆盖回去。
 - `enable=1` 写 `auto=1`，`enable=0` 写 `auto=0`
 - URL 或用户组变化 → `ifdown` + `ifup`；禁用 → `ifdown`；已启用、参数未变但接口掉线 → `ifup`；状态已一致 → 不动作
-- 修改 `openconnect-ui` 后由 ucitrack 自动触发 `/etc/init.d/openconnect-servers reload`
+- 修改 `openconnect-ui` 后自动触发 `/etc/init.d/openconnect-servers reload`：由 init 脚本的 `service_triggers()`（`procd_add_reload_trigger openconnect-ui`）注册，前提是服务已启用（安装时 `uci-defaults` 会 `enable`）。不要用 `/etc/config/ucitrack`——LuCI 自 24.10 起已不读该文件，改为 `/usr/share/ucitrack/*.json`，且 `ucitrack` 会跳过 `USE_PROCD=1` 的脚本
 
 ### 从独立版 luci-app-myvpns 迁移
 
