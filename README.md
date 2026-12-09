@@ -6,7 +6,7 @@ ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按
 |---|---|---|
 | `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次，可配到 64），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
 | `gnutls/` | `libgnutls` | GnuTLS 3.8.10，带 `_gnutls_set_keys()`（TLS1.2/DTLS1.2）与 `_tls13_set_keys()`（TLS1.3）两个密钥钩子和记录序号导出补丁；openconnect 的 GnuTLS 后端靠它把 DTLS/CSTP 记录交给 ZXSEC。 |
-| `luci-app-openconnect/` | `luci-app-openconnect` | 可选 UI。提供状态页（连接状态、ZXSEC 硬件遥测、日志）和 `luci.openconnect` 这个 rpcd 后端（status / logs / action / 证书读写）。**netifd 协议配置界面来自官方 `luci-proto-openconnect`**，本包不再自带 `protocol/openconnect.js`——两者曾各带一份同名文件，apk 不允许两个包拥有同一路径，安装直接失败。 |
+| `luci-app-openconnect/` | `luci-app-openconnect` | 可选 UI。提供状态页（连接状态、ZXSEC 硬件遥测、日志）和 `luci.openconnect` 这个 rpcd 后端（status / logs / action / 证书读写），以及每接口多服务器切换（安装后不自动创建接口，用法见该目录 `README.md`）。**netifd 协议配置界面来自官方 `luci-proto-openconnect`**，本包不再自带 `protocol/openconnect.js`——两者曾各带一份同名文件，apk 不允许两个包拥有同一路径，安装直接失败。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 >

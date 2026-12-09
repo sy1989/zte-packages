@@ -2,9 +2,42 @@
 'require rpc';
 'require poll';
 'require form';
+'require fs';
 'require uci';
 'require ui';
 'require view';
+'require dom';
+
+var SWITCH_INIT = '/etc/init.d/openconnect-servers';
+var SECTION_RE = /^[A-Za-z0-9_]+$/;
+
+function switchList(value) {
+	if (Array.isArray(value))
+		return value;
+
+	if (value == null || value === '')
+		return [];
+
+	return [ value ];
+}
+
+function switchRowFromSection(section) {
+	var servernames = switchList(section.servernames);
+
+	return {
+		name: section['.name'],
+		enable: section.enable === '1',
+		servernames: servernames,
+		selected: section.servername_selected || servernames[0] || '',
+		menuOpen: false,
+		deleted: false
+	};
+}
+
+function sortSwitchRows(rows) {
+	rows.sort(function(a, b) { return a.name.localeCompare(b.name); });
+	return rows;
+}
 
 var callStatus = rpc.declare({
 	object: 'luci.openconnect',
@@ -62,8 +95,251 @@ return view.extend({
 		});
 	},
 
+	/* ---------------- 服务器切换（移植自 luci-app-myvpns） ---------------- */
+
+	closeSwitchMenus: function() {
+		var changed = false;
+		for (var i = 0; i < this.switchRows.length; i++) {
+			if (this.switchRows[i].menuOpen) {
+				this.switchRows[i].menuOpen = false;
+				changed = true;
+			}
+		}
+		if (changed)
+			this.renderSwitchRows();
+	},
+
+	readSwitchRows: function() {
+		var self = this;
+		var known = {};
+		var rows = [];
+
+		(uci.sections('openconnect-ui', 'vpn') || []).forEach(function(section) {
+			known[section['.name']] = true;
+			rows.push(switchRowFromSection(section));
+		});
+
+		uci.sections('network', 'interface').forEach(function(section) {
+			var name = section['.name'];
+			if (section.proto !== 'openconnect' || known[name])
+				return;
+
+			rows.push({
+				name: name,
+				enable: uci.get('network', name, 'auto') !== '0',
+				servernames: [],
+				selected: uci.get('network', name, 'uri') || '',
+				menuOpen: false,
+				deleted: false
+			});
+		});
+
+		this.switchOriginal = {};
+		this.switchRows = sortSwitchRows(rows);
+		this.switchRows.forEach(function(row) {
+			self.switchOriginal[row.name] = { selected: row.selected, enable: row.enable };
+		});
+	},
+
+	renderSwitchRows: function() {
+		var active = this.switchRows.filter(function(row) { return !row.deleted; });
+		var cells = [].concat.apply([], active.map(this.renderSwitchRow.bind(this)));
+		dom.content(this.switchBody, cells);
+	},
+
+	renderSwitchRow: function(row) {
+		var self = this;
+		var serverInput = E('input', { 'class': 'cbi-input-text', 'placeholder': _('服务器地址') });
+		var items = row.servernames.map(function(servername) {
+			return E('div', { 'class': 'oc-combo-item' }, [
+				E('button', {
+					'type': 'button',
+					'class': 'btn oc-combo-label',
+					'click': function(ev) {
+						ev.stopPropagation();
+						self.selectSwitchServer(row, servername);
+					}
+				}, servername),
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-remove oc-combo-remove',
+					'click': function(ev) {
+						ev.stopPropagation();
+						self.removeSwitchServer(row, servername);
+					}
+				}, '-')
+			]);
+		});
+
+		if (!items.length)
+			items.push(E('div', { 'class': 'oc-combo-item' },
+				[ E('span', { 'class': 'oc-combo-label' }, _('暂无服务器')) ]));
+
+		items.push(E('div', { 'class': 'oc-combo-add' }, [
+			serverInput,
+			E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-add',
+				'click': function(ev) {
+					ev.stopPropagation();
+					self.addSwitchServer(row, serverInput);
+				}
+			}, '+')
+		]));
+
+		var combo = E('div', {
+			'class': 'oc-combo',
+			'click': function(ev) { ev.stopPropagation(); }
+		}, [
+			E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button oc-combo-toggle',
+				'click': function(ev) {
+					ev.stopPropagation();
+					row.menuOpen = !row.menuOpen;
+					self.renderSwitchRows();
+				}
+			}, [
+				E('span', {}, row.selected || _('未选择')),
+				E('span', {}, row.menuOpen ? '▲' : '▼')
+			]),
+			row.menuOpen ? E('div', { 'class': 'oc-combo-menu' }, items) : ''
+		]);
+
+		return [
+			E('div', { 'class': 'oc-switch-cell' }, [
+				E('input', {
+					'type': 'checkbox',
+					'checked': row.enable ? 'checked' : null,
+					'change': function(ev) { row.enable = ev.target.checked; }
+				})
+			]),
+			E('div', { 'class': 'oc-switch-cell' }, [ row.name ]),
+			E('div', { 'class': 'oc-switch-cell' }, [ combo ]),
+			E('div', { 'class': 'oc-switch-cell oc-switch-actions' }, [
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-remove',
+					'click': ui.createHandlerFn(self, 'deleteSwitchRow', row)
+				}, _('删除'))
+			])
+		];
+	},
+
+	addSwitchRow: function(select) {
+		var name = select && select.value;
+		if (!name)
+			return;
+
+		for (var i = 0; i < this.switchRows.length; i++) {
+			if (this.switchRows[i].name === name) {
+				this.switchRows[i].deleted = false;
+				this.renderSwitchRows();
+				return;
+			}
+		}
+
+		this.switchRows.push({
+			name: name,
+			enable: false,
+			servernames: [],
+			selected: uci.get('network', name, 'uri') || '',
+			menuOpen: false,
+			deleted: false
+		});
+		sortSwitchRows(this.switchRows);
+		this.renderSwitchRows();
+	},
+
+	selectSwitchServer: function(row, servername) {
+		row.selected = servername;
+		row.menuOpen = false;
+		this.renderSwitchRows();
+	},
+
+	addSwitchServer: function(row, input) {
+		var servername = (input.value || '').trim();
+		if (!servername)
+			return;
+
+		if (row.servernames.indexOf(servername) === -1)
+			row.servernames.push(servername);
+
+		row.selected = servername;
+		row.menuOpen = true;
+		input.value = '';
+		this.renderSwitchRows();
+	},
+
+	removeSwitchServer: function(row, servername) {
+		var index = row.servernames.indexOf(servername);
+		if (index === -1)
+			return;
+
+		row.servernames.splice(index, 1);
+		if (row.selected === servername)
+			row.selected = row.servernames[0] || '';
+
+		this.renderSwitchRows();
+	},
+
+	deleteSwitchRow: function(row) {
+		row.deleted = true;
+		this.renderSwitchRows();
+	},
+
+	writeSwitchConfig: function() {
+		var self = this;
+		var current = {};
+
+		this.switchRows.forEach(function(row) {
+			if (row.deleted) {
+				if (self.switchOriginal[row.name])
+					uci.remove('openconnect-ui', row.name);
+				return;
+			}
+
+			current[row.name] = true;
+			if (!uci.get('openconnect-ui', row.name))
+				uci.add('openconnect-ui', 'vpn', row.name);
+
+			uci.set('openconnect-ui', row.name, 'enable', row.enable ? '1' : '0');
+			uci.set('openconnect-ui', row.name, 'servernames', row.servernames);
+
+			if (row.selected)
+				uci.set('openconnect-ui', row.name, 'servername_selected', row.selected);
+			else
+				uci.unset('openconnect-ui', row.name, 'servername_selected');
+		});
+
+		Object.keys(this.switchOriginal).forEach(function(name) {
+			if (!current[name] && uci.get('openconnect-ui', name))
+				uci.remove('openconnect-ui', name);
+		});
+
+		return uci.save();
+	},
+
+	handleSwitchSave: function() {
+		return this.writeSwitchConfig();
+	},
+
+	handleSwitchSaveApply: function() {
+		return this.writeSwitchConfig()
+			.then(function() { return ui.changes.apply(); })
+			.then(function() { return fs.exec(SWITCH_INIT, [ 'reload' ]); })
+			.then(function() { window.location.reload(); })
+			.catch(function(e) {
+				ui.addNotification(null, E('p', {}, _('保存并应用失败：%s').format(e.message || e)), 'error');
+			});
+	},
+
 	load: function() {
-		return Promise.all([ callStatus(), uci.load('network') ]);
+		return Promise.all([
+			callStatus(),
+			uci.load('network'),
+			uci.load('openconnect-ui').catch(function() { return null; })
+		]);
 	},
 
 	/* 单个接口：状态表 + 按钮 + 遥测表 */
@@ -187,6 +463,70 @@ return view.extend({
 			logBody
 		]);
 
+		/* 服务器切换卡片 */
+		this.readSwitchRows();
+		this.switchBody = E('div', { 'style': 'display:contents' });
+		this.switchOutside = this.closeSwitchMenus.bind(this);
+		document.addEventListener('click', this.switchOutside);
+
+		var ifaceSelect = E('select', { 'class': 'cbi-input-select' });
+		var switchNames = {};
+		this.switchRows.forEach(function(row) { switchNames[row.name] = true; });
+		uci.sections('network', 'interface').forEach(function(section) {
+			if (section.proto !== 'openconnect' || switchNames[section['.name']])
+				return;
+			ifaceSelect.appendChild(E('option', { 'value': section['.name'] }, section['.name']));
+		});
+
+		var switchCard = E('div', { 'class': 'cbi-map', 'style': 'margin-bottom:1em' }, [
+			E('style', [
+				'.oc-sw-grid{display:grid;grid-template-columns:70px 150px minmax(240px,1fr) 80px;column-gap:12px;row-gap:8px;align-items:center}',
+				'.oc-sw-head{font-weight:bold;border-bottom:1px solid var(--border-color-low,#ddd);padding-bottom:4px}',
+				'.oc-sw-actions{text-align:right}',
+				'.oc-combo{position:relative;min-width:0}',
+				'.oc-combo-toggle{width:100%;text-align:left;display:flex;justify-content:space-between;align-items:center}',
+				'.oc-combo-menu{position:absolute;z-index:20;left:0;right:0;margin-top:2px;background:var(--background-color-high,#fff);border:1px solid var(--border-color-medium,#ccc);box-shadow:0 2px 8px rgba(0,0,0,.16)}',
+				'.oc-combo-item{display:flex;align-items:center;gap:4px;padding:4px}',
+				'.oc-combo-item:hover{background:var(--background-color-medium,#f3f3f3)}',
+				'.oc-combo-label{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}',
+				'.oc-combo-remove{min-width:2.4em}',
+				'.oc-combo-add{display:flex;gap:4px;padding:4px;border-top:1px solid var(--border-color-low,#ddd)}',
+				'.oc-combo-add .cbi-input-text{min-width:0;flex:1}',
+				'@media(max-width:700px){.oc-sw-grid{grid-template-columns:48px 90px minmax(140px,1fr) 64px;column-gap:6px}}'
+			].join('\n')),
+			E('h3', {}, _('服务器切换')),
+			E('div', { 'class': 'cbi-section-descr' },
+				_('为每个接口维护多个服务器地址；保存并应用只会同步 network 的 uri/auto，URL 变化时才重连。')),
+			E('div', { 'class': 'oc-sw-grid' }, [
+				E('div', { 'class': 'oc-sw-head' }, _('启用')),
+				E('div', { 'class': 'oc-sw-head' }, _('接口')),
+				E('div', { 'class': 'oc-sw-head' }, _('当前服务器')),
+				E('div', { 'class': 'oc-sw-head oc-sw-actions' }, ''),
+				this.switchBody
+			]),
+			E('div', { 'style': 'display:flex;gap:6px;align-items:center;margin:8px 0' }, [
+				ifaceSelect,
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-add',
+					'click': ui.createHandlerFn(this, 'addSwitchRow', ifaceSelect)
+				}, _('添加接口'))
+			]),
+			E('div', { 'style': 'display:flex;gap:6px' }, [
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-neutral',
+					'click': ui.createHandlerFn(this, 'handleSwitchSave')
+				}, _('仅保存')),
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-apply',
+					'click': ui.createHandlerFn(this, 'handleSwitchSaveApply')
+				}, _('保存并应用'))
+			])
+		]);
+		this.renderSwitchRows();
+
 		var map = new form.Map('network', _('OpenConnect VPN 接口'),
 			_('每个 proto=openconnect 的接口都是一条独立的客户端连接（各自的 openconnect 进程与遥测）。ZXSEC 硬件记录层在协商出 DTLS1.2 / CSTP TLS1.2+ AES-GCM 时自动接管，无需额外开关。'));
 
@@ -202,8 +542,11 @@ return view.extend({
 		s.tab('advanced', _('高级设置'));
 
 		s.taboption('general', form.Flag, 'auto', _('开机自动连接'));
-		var o = s.taboption('general', form.Value, 'server', _('服务器地址'), _('域名或 IP[:端口]'));
+		var o = s.taboption('general', form.Value, 'uri', _('服务器地址'), _('完整 URL（https://host:443/path）；旧配置的 server 字段仍兼容'));
 		o.rmempty = false;
+		o.load = function(section_id) {
+			return uci.get('network', section_id, 'uri') || uci.get('network', section_id, 'server') || '';
+		};
 		s.taboption('general', form.Value, 'username', _('用户名'));
 		o = s.taboption('general', form.Value, 'password', _('密码'), _('保存于 /etc/config/network（明文）'));
 		o.password = true;
@@ -237,6 +580,7 @@ return view.extend({
 				E('h3', {}, _('连接状态')),
 				connWrap
 			]),
+			switchCard,
 			E('div', { 'id': 'oc-map-holder' }),
 			logCard
 		]);
@@ -257,5 +601,10 @@ return view.extend({
 				return root;
 			});
 		});
+	},
+
+	remove: function() {
+		if (this.switchOutside)
+			document.removeEventListener('click', this.switchOutside);
 	}
 });

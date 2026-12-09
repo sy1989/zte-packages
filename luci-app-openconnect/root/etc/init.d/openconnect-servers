@@ -1,0 +1,27 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: MIT
+# Apply server-switch config (openconnect-ui vpn sections) to network uri/auto.
+
+START=99
+USE_PROCD=1
+
+start_service() {
+	:
+}
+
+service_triggers() {
+	procd_add_reload_trigger openconnect-ui
+}
+
+reload_service() {
+	logger -t openconnect-servers "applying server switch config"
+	/usr/libexec/openconnect/switch apply-all
+}
+
+reload() {
+	reload_service
+}
+
+restart() {
+	reload_service
+}

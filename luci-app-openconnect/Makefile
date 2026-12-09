@@ -25,7 +25,8 @@ define Package/luci-app-openconnect/description
   Status page and control panel for the netifd 'openconnect' interface:
   connection state, ZXSEC hardware record-layer telemetry (per-direction
   packets/bytes, HW batch statistics from /var/run/openconnect-zxsec.stats),
-  logs, and basic connection settings written to /etc/config/network.
+  logs, basic connection settings written to /etc/config/network, and a
+  per-interface multi-server switcher that keeps network uri/auto in sync.
 
   The netifd protocol UI itself comes from luci-proto-openconnect: this
   package only provides the 'luci.openconnect' rpcd backend (status, logs,
@@ -54,6 +55,12 @@ define Package/luci-app-openconnect/install
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./root/etc/uci-defaults/99-openconnect-defaults $(1)/etc/uci-defaults/99-openconnect-defaults
+
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./root/etc/init.d/openconnect-servers $(1)/etc/init.d/openconnect-servers
+
+	$(INSTALL_DIR) $(1)/usr/libexec/openconnect
+	$(INSTALL_BIN) ./root/usr/libexec/openconnect/switch $(1)/usr/libexec/openconnect/switch
 
 	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
 	$(INSTALL_BIN) ./root/usr/libexec/rpcd/luci.openconnect $(1)/usr/libexec/rpcd/luci.openconnect
