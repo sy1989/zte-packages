@@ -1,6 +1,8 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: MIT
-# Apply server-switch config (openconnect-ui vpn sections) to network uri/auto.
+# 把 openconnect-ui 的 vpn section（服务器列表 / 端口 / 用户组）应用到 network 的
+# uri / usergroup / auto，必要时 ifdown+ifup。脚本名与配置名一致（都叫
+# openconnect-ui），改配置 → reload 本服务。
 
 START=99
 USE_PROCD=1
@@ -23,7 +25,7 @@ service_stopped() {
 }
 
 reload_service() {
-	logger -t openconnect-servers "applying server switch config"
+	logger -t openconnect-ui "applying server switch config"
 	/usr/libexec/openconnect/switch apply-all
 }
 

@@ -14,7 +14,7 @@
 			},
 			"uci": [ "network", "openconnect-ui" ],
 			"file": {
-				"/etc/init.d/openconnect-servers": [ "exec" ],
+				"/etc/init.d/openconnect-ui": [ "exec" ],
 				"/usr/libexec/openconnect/switch": [ "exec" ]
 			}
 		}

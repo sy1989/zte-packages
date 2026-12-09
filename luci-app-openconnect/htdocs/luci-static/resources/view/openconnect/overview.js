@@ -8,7 +8,7 @@
 'require view';
 'require dom';
 
-var SWITCH_INIT = '/etc/init.d/openconnect-servers';
+var SWITCH_INIT = '/etc/init.d/openconnect-ui';
 var SECTION_RE = /^[A-Za-z0-9_]+$/;
 
 function switchList(value) {

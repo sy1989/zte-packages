@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-openconnect
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -57,7 +57,7 @@ define Package/luci-app-openconnect/install
 	$(INSTALL_BIN) ./root/etc/uci-defaults/99-openconnect-defaults $(1)/etc/uci-defaults/99-openconnect-defaults
 
 	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./root/etc/init.d/openconnect-servers $(1)/etc/init.d/openconnect-servers
+	$(INSTALL_BIN) ./root/etc/init.d/openconnect-ui $(1)/etc/init.d/openconnect-ui
 
 	$(INSTALL_DIR) $(1)/usr/libexec/openconnect
 	$(INSTALL_BIN) ./root/usr/libexec/openconnect/switch $(1)/usr/libexec/openconnect/switch

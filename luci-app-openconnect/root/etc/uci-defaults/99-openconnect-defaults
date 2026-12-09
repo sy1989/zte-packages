@@ -9,9 +9,13 @@
 # 注意：不要再往 /etc/config/ucitrack 写。LuCI 自 24.10 起（openwrt/luci a55b601f37）
 # 已删除该配置文件，只读 /usr/share/ucitrack/*.json；而 ucitrack 又会跳过声明了
 # USE_PROCD=1 的脚本，本包属于这一类，因此这条链路完全由 procd 触发器负责。
-if [ -x /etc/init.d/openconnect-servers ]; then
-	/etc/init.d/openconnect-servers enable >/dev/null 2>&1
+if [ -x /etc/init.d/openconnect-ui ]; then
+	/etc/init.d/openconnect-ui enable >/dev/null 2>&1
 fi
+
+# 旧版本的 init 脚本叫 openconnect-servers，改名后清掉残留的 rc.d 链接，
+# 否则开机会去执行一个已不存在的脚本
+rm -f /etc/rc.d/S99openconnect-servers 2>/dev/null
 
 # 清掉旧版本写进 ucitrack 的残留 section（仅升级自 23.05 及更早的系统上存在该文件）
 if [ -f /etc/config/ucitrack ]; then

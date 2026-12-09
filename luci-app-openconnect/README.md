@@ -47,6 +47,8 @@ ifup vpn0
 ## 服务器切换与每接口附加属性
 
 配置保存在 `/etc/config/openconnect-ui`，每个 `vpn` section 的名字必须和 `network` 里的接口名一致。
+
+应用它的是 `/etc/init.d/openconnect-ui`——**配置名与 init 脚本同名**（和 `network`/`network` 一样），`reload` 就是把配置同步进 `network`。之前这个脚本叫 `openconnect-servers`，升级时会自动改名并清掉旧的 `/etc/rc.d` 链接。
 端口和用户组是**本包自己的参数**，也放在这里，不进 `network`（`network` 只由本包写入 proto 认的
 `uri` / `usergroup` / `auto` / `server`+`port`）：
 
@@ -59,7 +61,7 @@ uci add_list openconnect-ui.vpn0.servernames='vpn.example.com'
 uci add_list openconnect-ui.vpn0.servernames='https://backup.example.com:9443'
 uci set openconnect-ui.vpn0.servername_selected='vpn.example.com'
 uci commit openconnect-ui
-/etc/init.d/openconnect-servers reload
+/etc/init.d/openconnect-ui reload
 ```
 
 | openconnect-ui 字段 | 说明 |
@@ -81,7 +83,7 @@ uci commit openconnect-ui
 - 若在官方「网络 → 接口」页（`luci-proto-openconnect`）或命令行改过 `uri`，页面打开时会以接口实际连接的地址为准并并入服务器列表，不会被 `openconnect-ui` 里过期的 `servername_selected` 覆盖回去。
 - `enable=1` 写 `auto=1`，`enable=0` 写 `auto=0`
 - URL 或用户组变化 → `ifdown` + `ifup`；禁用 → `ifdown`；已启用、参数未变但接口掉线 → `ifup`；状态已一致 → 不动作
-- 修改 `openconnect-ui` 后自动触发 `/etc/init.d/openconnect-servers reload`：由 init 脚本的 `service_triggers()`（`procd_add_reload_trigger openconnect-ui`）注册，前提是服务已启用（安装时 `uci-defaults` 会 `enable`）。不要用 `/etc/config/ucitrack`——LuCI 自 24.10 起已不读该文件，改为 `/usr/share/ucitrack/*.json`，且 `ucitrack` 会跳过 `USE_PROCD=1` 的脚本
+- 修改 `openconnect-ui` 后自动触发 `/etc/init.d/openconnect-ui reload`：由 init 脚本的 `service_triggers()`（`procd_add_reload_trigger openconnect-ui`）注册，前提是服务已启用（安装时 `uci-defaults` 会 `enable`）。不要用 `/etc/config/ucitrack`——LuCI 自 24.10 起已不读该文件，改为 `/usr/share/ucitrack/*.json`，且 `ucitrack` 会跳过 `USE_PROCD=1` 的脚本
 
 ### 从独立版 luci-app-myvpns 迁移
 
