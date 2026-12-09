@@ -755,6 +755,8 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
     uint32_t data_off[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];
+    /* 逐条记录是否原地解密：第二个循环（tag 校验）还要用，必须按条保存 */
+    int in_place[ZXREC_MAX_BATCH];
     /* 原地解密（in_place）时硬件重算的 tag 会盖掉线上 tag，先留一份 */
     uint8_t tag_save[ZXREC_MAX_BATCH][ZXREC_TAG_LEN];
 
@@ -769,7 +771,6 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
         size_t rel = input_in_arena
             ? (size_t)((uintptr_t)p - (uintptr_t)rl->arena) : 0;
         uint32_t slot;
-        int in_place;
         uint16_t epoch;
         uint64_t seq48;
 
@@ -810,15 +811,15 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
         }
         /* 只有"数据报首条记录恰好落在自己槽的数据区"才能原地解密。
          * 同报后续记录虽也在 arena，但用的是另一个槽，必须拷过去。 */
-        in_place = input_in_arena && rel == (size_t)slot + ZXREC_AAD_OFF;
+        in_place[i] = input_in_arena && rel == (size_t)slot + ZXREC_AAD_OFF;
         slot_base[i] = slot;
-        data_off[i] = in_place
+        data_off[i] = in_place[i]
             ? (uint32_t)(rel + ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN)
             : slot + ZXREC_AAD_OFF;
         {
             size_t cap = rl_slot_cap(rl, slot);
 
-            if (in_place)
+            if (in_place[i])
                 cap = cap > ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN
                     ? cap - (ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN) : 0;
             if (ct_len[i] > cap) {
@@ -829,7 +830,7 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
         }
 
         seq8[i] = ((uint64_t)epoch << 48) | seq48;
-        if (in_place && zx_sw_tag(rl))
+        if (in_place[i] && zx_sw_tag(rl))
             memcpy(tag_save[i],
                    p + ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN + ct_len[i],
                    ZXREC_TAG_LEN);
@@ -837,7 +838,7 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
             uint8_t *dst_slot = rl->arena + slot;
 
             build_aad(dst_slot, seq8[i], ct_len[i], 1);
-            if (!in_place) {
+            if (!in_place[i]) {
                 /* 显式 nonce 留在原处，密文 + tag 进本槽数据区。
                  * 源可能同在 arena（同报后续记录）；目的已换成独立槽，
                  * 仍用 memmove 防重叠。 */
@@ -867,7 +868,7 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
     if (zx_sw_tag(rl)) {
         for (int i = 0; i < n; i++) {
             const uint8_t *wire_tag =
-                (in_place && input_in_arena)
+                in_place[i]
                 ? tag_save[i]
                 : (const uint8_t *)in[i].iov_base
                   + ZXREC_DTLS_HDR_LEN
