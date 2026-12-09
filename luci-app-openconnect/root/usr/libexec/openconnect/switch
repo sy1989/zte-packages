@@ -12,6 +12,14 @@
 #
 # Effective connection URL lives in network.<section>.uri; this helper keeps
 # uri/auto in sync and only restarts an interface when the URL actually changes.
+#
+# The uci dialect here is the openconnect proto's (openconnect/files/openconnect.sh):
+#   uri='https://host[:port][/usergroup]'   <- what luci-proto-openconnect writes
+#   server='host' + port='443'              <- legacy / command line form
+# uri wins when both are present. luci-proto-openconnect has no separate usergroup
+# field, it puts the --usergroup value in the uri path, so rewriting the whole uri
+# from a bare hostname would silently drop the port and the user group. Bare
+# hostnames therefore inherit scheme/port/path from the interface's current uri.
 
 set -u
 
@@ -55,20 +63,130 @@ selected_changed() {
 	[ "$(uci -q get "$CFG_PKG.$SECTION.servername_selected")" != "$OLD_SELECTED" ]
 }
 
+# ---- uri 解析与构建（对齐 openconnect proto 的 uci 写法） --------------------
+
+# uri_split <url>：拆出 U_SCHEME / U_HOST / U_PORT / U_PATH。host 保留 IPv6 的方括号。
+uri_split() {
+	U_SCHEME=""
+	U_HOST=""
+	U_PORT=""
+	U_PATH=""
+
+	rest="$1"
+
+	case "$rest" in
+		*://*) U_SCHEME="${rest%%://*}"; rest="${rest#*://}" ;;
+	esac
+
+	case "$rest" in
+		*/*) U_PATH="/${rest#*/}" ;;
+	esac
+
+	authority="${rest%%/*}"
+
+	case "$authority" in
+		\[*\]:*) U_HOST="${authority%:*}"; U_PORT="${authority##*:}" ;;
+		\[*\])   U_HOST="$authority" ;;
+		*:*:*)
+			# 没加方括号的 IPv6，整串当主机名（不加括号就没法再带端口）
+			U_HOST="$authority"
+			;;
+		*:*)     U_HOST="${authority%:*}"; U_PORT="${authority##*:}" ;;
+		*)       U_HOST="$authority" ;;
+	esac
+}
+
+# uri_hostport <host> <port>：拼回 authority，裸 IPv6 自动补方括号
+uri_hostport() {
+	hp_host="$1"
+	hp_port="$2"
+
+	[ -n "$hp_host" ] || return 0
+
+	case "$hp_host" in
+		\[*\]) ;;
+		*:*:*) hp_host="[$hp_host]" ;;
+	esac
+
+	if [ -n "$hp_port" ]; then
+		printf '%s:%s\n' "$hp_host" "$hp_port"
+	else
+		printf '%s\n' "$hp_host"
+	fi
+}
+
+# openconnect-ui 的选中项 -> network.uri
+#
+# 完整 URL（带 scheme）原样写回；只写主机名时，scheme / 端口 / 路径沿用接口当前的
+# uri（以及旧配置的 port），所以在官方 proto 界面里配好的 :8443 或 /usergroup 不会
+# 因为切一次服务器就丢。接口显式配了 usergroup 的用户组由 --usergroup 传给
+# openconnect，此时不再继承旧 uri 的路径，避免两个来源打架。
 selected_uri() {
 	selected="$1"
 
 	case "$selected" in
-		http://*|https://*)
-			printf '%s\n' "$selected"
-			;;
 		"")
 			printf '\n'
+			return 0
 			;;
-		*)
-			printf 'https://%s\n' "$selected"
+		*://*)
+			printf '%s\n' "$selected"
+			return 0
 			;;
 	esac
+
+	uri_split "$selected"
+	sel_host="$U_HOST"
+	sel_port="$U_PORT"
+	sel_path="$U_PATH"
+
+	uri_split "$(uci -q get "network.$SECTION.uri" 2>/dev/null)"
+	uri_scheme="${U_SCHEME:-https}"
+	uri_port="$U_PORT"
+	uri_path="$U_PATH"
+
+	[ -n "$uri_port" ] || uri_port="$(uci -q get "network.$SECTION.port" 2>/dev/null)"
+
+	[ -n "$(uci -q get "network.$SECTION.usergroup" 2>/dev/null)" ] && uri_path=""
+
+	port="${sel_port:-$uri_port}"
+	path="${sel_path:-$uri_path}"
+	host="$(uri_hostport "$sel_host" "$port")"
+
+	case "$host" in
+		"") printf '%s://%s\n' "$uri_scheme" "$path"; return 0 ;;
+	esac
+
+	printf '%s://%s%s\n' "$uri_scheme" "$host" "$path"
+}
+
+# 旧配置可能仍带 server(+port)：跟着 uri 一起更新，免得 uri 哪天被清掉后回落到旧主机。
+sync_legacy_server() {
+	new_uri="$1"
+
+	[ -n "$new_uri" ] || return 0
+	uci -q get "network.$SECTION.server" >/dev/null 2>&1 || return 0
+
+	uri_split "$new_uri"
+	new_host="$U_HOST"
+	new_port="$U_PORT"
+
+	case "$new_host" in
+		\[*) new_host="${new_host#\[}"; new_host="${new_host%\]}" ;;
+	esac
+
+	[ -n "$new_host" ] || return 0
+
+	uci set "network.$SECTION.server=$new_host"
+
+	if [ -n "$new_port" ]; then
+		uci set "network.$SECTION.port=$new_port"
+	else
+		uci -q delete "network.$SECTION.port"
+	fi
+
+	log "synced legacy network.$SECTION.server=$new_host port=${new_port:--}"
+	return 0
 }
 
 sync_network() {
@@ -89,6 +207,8 @@ sync_network() {
 	else
 		uci set "network.$SECTION.auto=0"
 	fi
+
+	sync_legacy_server "$uri"
 
 	uci commit network
 	log "synced network.$SECTION uri=$uri auto=$(uci -q get "network.$SECTION.auto")"
@@ -112,6 +232,8 @@ sync_network_no_commit() {
 	else
 		uci set "network.$SECTION.auto=0"
 	fi
+
+	sync_legacy_server "$uri"
 
 	log "staged network.$SECTION uri=$uri auto=$ENABLE_VALUE"
 }

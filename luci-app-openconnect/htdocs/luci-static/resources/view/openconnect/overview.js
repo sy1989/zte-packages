@@ -22,13 +22,27 @@ function switchList(value) {
 }
 
 function switchRowFromSection(section) {
-	var servernames = switchList(section.servernames);
+	var servernames = switchList(section.servernames).slice();
+	var stored = section.servername_selected || '';
+	var actual = currentServer(section['.name']);
+
+	/*
+	 * 官方 luci-proto-openconnect / 命令行可能改过 uri，此时 openconnect-ui 里的
+	 * servername_selected 已过期。以接口实际连接的地址为准，并把它并进列表，
+	 * 否则页面上点一次保存就会把用户刚改的服务器覆盖回去。
+	 */
+	if (actual && serverHost(actual) !== serverHost(stored)) {
+		if (servernames.indexOf(actual) < 0 && !servernames.some(function(name) { return serverHost(name) === serverHost(actual); }))
+			servernames.push(actual);
+
+		stored = actual;
+	}
 
 	return {
 		name: section['.name'],
 		enable: section.enable === '1',
 		servernames: servernames,
-		selected: section.servername_selected || servernames[0] || '',
+		selected: pickSelected(servernames, stored),
 		menuOpen: false,
 		deleted: false
 	};
@@ -37,6 +51,72 @@ function switchRowFromSection(section) {
 function sortSwitchRows(rows) {
 	rows.sort(function(a, b) { return a.name.localeCompare(b.name); });
 	return rows;
+}
+
+/*
+ * network 里的连接地址是 openconnect proto 的写法：
+ *   uri='https://host[:port][/usergroup]'   （luci-proto-openconnect 只写这个）
+ *   server='host' + port='443'              （旧配置 / 命令行写法，uri 优先）
+ * 官方 proto 没有独立的 usergroup 字段，--usergroup 值就在 uri 路径里，
+ * 所以这里只取主机名用于显示和匹配，端口与路径由 switch helper 写回时沿用。
+ */
+function parseUri(value) {
+	var raw = String(value || '').trim();
+
+	if (!raw)
+		return null;
+
+	var m = raw.match(/^(?:([A-Za-z][A-Za-z0-9+.-]*):\/\/)?(\[[^\]]*\]|[^\/:]*)(?::(\d+))?(\/[^?#]*)?$/);
+
+	if (!m || !m[2]) {
+		/* 没加方括号的 IPv6：整串当主机名，与 switch helper 的处理保持一致 */
+		if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(raw) && raw.split(':').length > 2)
+			return { scheme: '', host: raw, port: '', path: '' };
+
+		return null;
+	}
+
+	return {
+		scheme: m[1] || '',
+		host: m[2].replace(/^\[|\]$/g, ''),
+		port: m[3] || '',
+		path: m[4] || ''
+	};
+}
+
+function serverHost(value) {
+	var parsed = parseUri(value);
+
+	return parsed ? parsed.host : String(value || '').trim();
+}
+
+function pickSelected(list, value) {
+	if (!value)
+		return list[0] || '';
+
+	if (list.indexOf(value) >= 0)
+		return value;
+
+	var host = serverHost(value);
+
+	for (var i = 0; i < list.length; i++)
+		if (host && serverHost(list[i]) === host)
+			return list[i];
+
+	return value;
+}
+
+/* 接口当前的服务器：uri 优先，退回旧配置的 server(+port) */
+function currentServer(name) {
+	var parsed = parseUri(uci.get('network', name, 'uri'));
+
+	if (parsed)
+		return parsed.host;
+
+	var server = uci.get('network', name, 'server') || '';
+	var port = uci.get('network', name, 'port') || '';
+
+	return server ? (port ? '%s:%s'.format(server, port) : server) : '';
 }
 
 var callStatus = rpc.declare({
@@ -124,11 +204,13 @@ return view.extend({
 			if (section.proto !== 'openconnect' || known[name])
 				return;
 
+			var selected = currentServer(name);
+
 			rows.push({
 				name: name,
 				enable: uci.get('network', name, 'auto') !== '0',
-				servernames: [],
-				selected: uci.get('network', name, 'uri') || '',
+				servernames: selected ? [ selected ] : [],
+				selected: selected,
 				menuOpen: false,
 				deleted: false
 			});
@@ -149,7 +231,7 @@ return view.extend({
 
 	renderSwitchRow: function(row) {
 		var self = this;
-		var serverInput = E('input', { 'class': 'cbi-input-text', 'placeholder': _('服务器地址') });
+		var serverInput = E('input', { 'class': 'cbi-input-text', 'placeholder': _('主机名或完整 URL') });
 		var items = row.servernames.map(function(servername) {
 			return E('div', { 'class': 'oc-combo-item' }, [
 				E('button', {
@@ -239,11 +321,12 @@ return view.extend({
 			}
 		}
 
+		var selected = currentServer(name);
 		this.switchRows.push({
 			name: name,
 			enable: false,
-			servernames: [],
-			selected: uci.get('network', name, 'uri') || '',
+			servernames: selected ? [ selected ] : [],
+			selected: selected,
 			menuOpen: false,
 			deleted: false
 		});
@@ -496,7 +579,7 @@ return view.extend({
 			].join('\n')),
 			E('h3', {}, _('服务器切换')),
 			E('div', { 'class': 'cbi-section-descr' },
-				_('为每个接口维护多个服务器地址；保存并应用只会同步 network 的 uri/auto，URL 变化时才重连。')),
+				_('为每个接口维护多个服务器地址；保存并应用只同步 network 的 uri/auto。条目可以只写主机名（切换时沿用接口当前的端口与 URL 路径，即用户组），也可以写完整 URL 强制指定；URL 变化时才重连。')),
 			E('div', { 'class': 'oc-sw-grid' }, [
 				E('div', { 'class': 'oc-sw-head' }, _('启用')),
 				E('div', { 'class': 'oc-sw-head' }, _('接口')),

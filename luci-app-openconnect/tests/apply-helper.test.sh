@@ -34,10 +34,12 @@ case "$cmd" in
 				short="${key#openconnect-ui.}"
 				if grep -q "^$short.type=vpn$" "$state"; then echo vpn; else exit 1; fi
 				;;
-			network.*.uri|network.*.auto)
-				sed -n "s/^$key=//p" "$state"
-				;;
 			network.*)
+				# 任意 network.<section>.<option>：state 里有就直接返回，模拟 uci 合并后的读取
+				if grep -q "^$key=" "$state"; then
+					sed -n "s/^$key=//p" "$state"
+					exit 0
+				fi
 				short="${key#network.}"
 				if grep -q "^network.$short.exists=1$" "$state"; then echo interface; else exit 1; fi
 				;;
@@ -152,5 +154,123 @@ if run_helper sync-network bad-name test.com 1 >/dev/null 2>&1; then
 	exit 1
 fi
 [ -s "$LOG" ] && { echo "unexpected log for invalid section" >&2; exit 1; }
+
+# 6. 只写主机名切换时：沿用接口 uri 里的端口与用户组路径（luci-proto-openconnect
+#    把 --usergroup 写在 uri 路径里，整条覆盖会把路径和端口一起丢掉）
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2.com
+network.op.exists=1
+network.op.uri=https://1.com:8443/group
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com:8443/group
+uci set network.op.auto=1
+uci commit network
+ifdown op
+ifup op"
+
+# 7. 条目写成完整 URL 时原样写入（端口/路径以条目为准）
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=https://3.com:9443/other
+network.op.exists=1
+network.op.uri=https://1.com:8443/group
+network.op.auto=1
+EOF
+run_helper apply-row op https://3.com:9443/other 1 1.com
+assert_log "uci set network.op.uri=https://3.com:9443/other
+uci set network.op.auto=1
+uci commit network
+ifdown op
+ifup op"
+
+# 8. 旧配置只有 server(+port)：uri 与 server/port 同步更新，端口沿用旧配置
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2.com
+network.op.exists=1
+network.op.server=1.com
+network.op.port=8443
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com:8443
+uci set network.op.auto=1
+uci set network.op.server=2.com
+uci set network.op.port=8443
+uci commit network
+ifdown op
+ifup op"
+
+# 9. 接口显式配了 usergroup：不继承 uri 路径，用户组交给 --usergroup
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2.com
+network.op.exists=1
+network.op.uri=https://1.com/g1
+network.op.usergroup=g1
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com
+uci set network.op.auto=1
+uci commit network
+ifdown op
+ifup op"
+
+# 10. IPv6 带方括号的条目：主机名替换后端口/路径保留
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=[2001:db8::2]
+network.op.exists=1
+network.op.uri=https://[2001:db8::1]:8443/g
+network.op.auto=1
+EOF
+run_helper apply-row op '[2001:db8::2]' 1 '[2001:db8::1]'
+assert_log "uci set network.op.uri=https://[2001:db8::2]:8443/g
+uci set network.op.auto=1
+uci commit network
+ifdown op
+ifup op"
+
+# 11. apply-all：先规划再写入，端口/路径继承只能计算一次（不能被自己刚写的 uri 带偏）
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2.com
+op.up=1
+network.op.exists=1
+network.op.uri=https://1.com:8443/group
+network.op.auto=1
+EOF
+run_helper apply-all
+assert_log "uci set network.op.uri=https://2.com:8443/group
+uci set network.op.auto=1
+uci commit network
+ifdown op
+ifup op"
+
+# 12. 裸 IPv6（用户没写方括号）也要拼出合法 URI
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2001:db8::2
+network.op.exists=1
+network.op.uri=https://[2001:db8::1]:8443/g
+network.op.auto=1
+EOF
+run_helper apply-row op '2001:db8::2' 1 '2001:db8::1'
+assert_log "uci set network.op.uri=https://[2001:db8::2]:8443/g
+uci set network.op.auto=1
+uci commit network
+ifdown op
+ifup op"
 
 echo "server-switch helper tests passed"

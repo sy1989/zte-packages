@@ -32,7 +32,7 @@ ifup vpn0
 
 | 字段 | 说明 |
 |---|---|
-| `uri` | 服务器完整 URL；不写协议头时脚本按 `https://` 处理 |
+| `uri` | 服务器完整 URL，`https://host[:port][/usergroup]`；不写协议头时脚本按 `https://` 处理。官方 `luci-proto-openconnect` 只写这个字段，用户组就在路径里 |
 | `auto` | 开机是否自动连接（缺省视为 1） |
 | `username` / `password` / `password2` | 账号、密码、第二密码 |
 | `vpn_protocol` | `anyconnect` / `nc` / `gp` / `pulse` / `f5` / `fortinet` / `array` |
@@ -60,9 +60,14 @@ uci commit openconnect-ui
 
 也可以在页面上方「服务器切换」表格里增删选服务器，然后点「保存并应用」。
 
-应用规则（由 `/usr/libexec/openconnect/switch` 执行）：
+应用规则（由 `/usr/libexec/openconnect/switch` 执行，读写的是 openconnect proto 的那套 uci）：
 
-- 把选中的服务器写入 `network.<接口>.uri`（无 `http://` / `https://` 前缀时自动补 `https://`）
+- 把选中的服务器写入 `network.<接口>.uri`：
+  - 条目是完整 URL（带 `scheme://`）→ 原样写入，端口/路径以条目为准；
+  - 条目只写主机名 → 补 `https://`，并**沿用接口当前 uri 里的端口和路径**（官方 proto 把 `--usergroup` 写在 uri 路径里，这样切服务器不会丢 `:8443` 或 `/usergroup`）；
+  - 接口显式配了 `usergroup` 时，用户组以该字段为准，不再从旧 uri 继承路径。
+- 旧配置若用 `server`(+`port`) 而不是 `uri`，这两个字段会跟着一起更新（proto 里 `uri` 优先，但保持两者一致，免得 `uri` 被清掉后回落到旧主机）。
+- 若在官方「网络 → 接口」页（`luci-proto-openconnect`）或命令行改过 `uri`，页面打开时会以接口实际连接的地址为准并并入服务器列表，不会被 `openconnect-ui` 里过期的 `servername_selected` 覆盖回去。
 - `enable=1` 写 `auto=1`，`enable=0` 写 `auto=0`
 - URL 变化 → `ifdown` + `ifup`；禁用 → `ifdown`；已启用、URL 未变但接口掉线 → `ifup`；状态已一致 → 不动作
 - 修改 `openconnect-ui` 后由 ucitrack 自动触发 `/etc/init.d/openconnect-servers reload`
