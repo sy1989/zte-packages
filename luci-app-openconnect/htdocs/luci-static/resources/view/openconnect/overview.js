@@ -21,10 +21,37 @@ function switchList(value) {
 	return [ value ];
 }
 
+/*
+ * 每接口的附加属性（端口、用户组）是本包自己的配置，存在 openconnect-ui 里；
+ * network 的 uri 只留 scheme://host[:port]，用户组写 network.usergroup（--usergroup）。
+ * 选项没配（而不是空值）时才从 network 现有 uri / usergroup 里认领一次，
+ * 页面保存后就以 openconnect-ui 为准。
+ */
+function rowExtras(section, name) {
+	var parsed = parseUri(uci.get('network', name, 'uri'));
+	var port = '';
+	var group = '';
+
+	if (section && section.port !== undefined)
+		port = section.port;
+	else if (parsed)
+		port = parsed.port;
+
+	if (section && section.usergroup !== undefined)
+		group = section.usergroup;
+	else if (parsed && parsed.path)
+		group = parsed.path.replace(/^\//, '');
+	else
+		group = uci.get('network', name, 'usergroup') || '';
+
+	return { port: port, usergroup: group };
+}
+
 function switchRowFromSection(section) {
 	var servernames = switchList(section.servernames).slice();
 	var stored = section.servername_selected || '';
 	var actual = currentServer(section['.name']);
+	var extras = rowExtras(section, section['.name']);
 
 	/*
 	 * 官方 luci-proto-openconnect / 命令行可能改过 uri，此时 openconnect-ui 里的
@@ -43,6 +70,8 @@ function switchRowFromSection(section) {
 		enable: section.enable === '1',
 		servernames: servernames,
 		selected: pickSelected(servernames, stored),
+		port: extras.port,
+		usergroup: extras.usergroup,
 		menuOpen: false,
 		deleted: false
 	};
@@ -88,6 +117,44 @@ function serverHost(value) {
 	var parsed = parseUri(value);
 
 	return parsed ? parsed.host : String(value || '').trim();
+}
+
+/* 拼回 scheme://host[:port]，不带路径（用户组单独存） */
+function buildUri(parsed) {
+	var host = parsed.host;
+
+	if (host.indexOf(':') >= 0 && host.charAt(0) != '[')
+		host = '[' + host + ']';
+
+	return '%s://%s%s'.format(parsed.scheme || 'https', host, parsed.port ? ':' + parsed.port : '');
+}
+
+function ensureUiSection(name) {
+	if (!uci.get('openconnect-ui', name))
+		uci.add('openconnect-ui', 'vpn', name);
+}
+
+/*
+ * 用户组：openconnect-ui 是我们的配置源，network.usergroup 是给 proto 的副本
+ * （--usergroup）。helper 在应用服务器切换时会再同步一次，值相同，不会打架。
+ */
+function writeGroup(name, group) {
+	ensureUiSection(name);
+	uci.set('openconnect-ui', name, 'usergroup', group);
+
+	if (group)
+		uci.set('network', name, 'usergroup', group);
+	else
+		uci.remove('network', name, 'usergroup');
+}
+
+/* 表单里改 uri 时，把端口和用户组同步进 openconnect-ui（我们的配置） */
+function syncOwnExtras(name, uri) {
+	var parsed = parseUri(uri);
+
+	ensureUiSection(name);
+	uci.set('openconnect-ui', name, 'port', (parsed && parsed.port) || '');
+	writeGroup(name, (parsed && parsed.path) ? parsed.path.replace(/^\//, '') : '');
 }
 
 function pickSelected(list, value) {
@@ -205,12 +272,15 @@ return view.extend({
 				return;
 
 			var selected = currentServer(name);
+			var extras = rowExtras(null, name);
 
 			rows.push({
 				name: name,
 				enable: uci.get('network', name, 'auto') !== '0',
 				servernames: selected ? [ selected ] : [],
 				selected: selected,
+				port: extras.port,
+				usergroup: extras.usergroup,
 				menuOpen: false,
 				deleted: false
 			});
@@ -298,6 +368,22 @@ return view.extend({
 			]),
 			E('div', { 'class': 'oc-switch-cell' }, [ row.name ]),
 			E('div', { 'class': 'oc-switch-cell' }, [ combo ]),
+			E('div', { 'class': 'oc-switch-cell' }, [
+				E('input', {
+					'class': 'cbi-input-text',
+					'placeholder': '443',
+					'value': row.port || '',
+					'change': function(ev) { row.port = (ev.target.value || '').trim(); }
+				})
+			]),
+			E('div', { 'class': 'oc-switch-cell' }, [
+				E('input', {
+					'class': 'cbi-input-text',
+					'placeholder': _('无'),
+					'value': row.usergroup || '',
+					'change': function(ev) { row.usergroup = (ev.target.value || '').trim(); }
+				})
+			]),
 			E('div', { 'class': 'oc-switch-cell oc-switch-actions' }, [
 				E('button', {
 					'type': 'button',
@@ -322,11 +408,15 @@ return view.extend({
 		}
 
 		var selected = currentServer(name);
+		var extras = rowExtras(null, name);
+
 		this.switchRows.push({
 			name: name,
 			enable: false,
 			servernames: selected ? [ selected ] : [],
 			selected: selected,
+			port: extras.port,
+			usergroup: extras.usergroup,
 			menuOpen: false,
 			deleted: false
 		});
@@ -388,6 +478,8 @@ return view.extend({
 
 			uci.set('openconnect-ui', row.name, 'enable', row.enable ? '1' : '0');
 			uci.set('openconnect-ui', row.name, 'servernames', row.servernames);
+			uci.set('openconnect-ui', row.name, 'port', row.port || '');
+			uci.set('openconnect-ui', row.name, 'usergroup', row.usergroup || '');
 
 			if (row.selected)
 				uci.set('openconnect-ui', row.name, 'servername_selected', row.selected);
@@ -563,7 +655,7 @@ return view.extend({
 
 		var switchCard = E('div', { 'class': 'cbi-map', 'style': 'margin-bottom:1em' }, [
 			E('style', [
-				'.oc-sw-grid{display:grid;grid-template-columns:70px 150px minmax(240px,1fr) 80px;column-gap:12px;row-gap:8px;align-items:center}',
+				'.oc-sw-grid{display:grid;grid-template-columns:70px 130px minmax(220px,1fr) 68px 110px 80px;column-gap:12px;row-gap:8px;align-items:center}',
 				'.oc-sw-head{font-weight:bold;border-bottom:1px solid var(--border-color-low,#ddd);padding-bottom:4px}',
 				'.oc-sw-actions{text-align:right}',
 				'.oc-combo{position:relative;min-width:0}',
@@ -575,15 +667,17 @@ return view.extend({
 				'.oc-combo-remove{min-width:2.4em}',
 				'.oc-combo-add{display:flex;gap:4px;padding:4px;border-top:1px solid var(--border-color-low,#ddd)}',
 				'.oc-combo-add .cbi-input-text{min-width:0;flex:1}',
-				'@media(max-width:700px){.oc-sw-grid{grid-template-columns:48px 90px minmax(140px,1fr) 64px;column-gap:6px}}'
+				'@media(max-width:700px){.oc-sw-grid{grid-template-columns:44px 80px minmax(140px,1fr) 56px 84px 56px;column-gap:6px}}'
 			].join('\n')),
 			E('h3', {}, _('服务器切换')),
 			E('div', { 'class': 'cbi-section-descr' },
-				_('为每个接口维护多个服务器地址；保存并应用只同步 network 的 uri/auto。条目可以只写主机名（切换时沿用接口当前的端口与 URL 路径，即用户组），也可以写完整 URL 强制指定；URL 变化时才重连。')),
+				_('为每个接口维护服务器列表、端口与用户组；这些附加属性存在 /etc/config/openconnect-ui。保存并应用只写 network 的 uri（scheme://host[:port]）与 usergroup，URL 或用户组变化时才重连。')),
 			E('div', { 'class': 'oc-sw-grid' }, [
 				E('div', { 'class': 'oc-sw-head' }, _('启用')),
 				E('div', { 'class': 'oc-sw-head' }, _('接口')),
 				E('div', { 'class': 'oc-sw-head' }, _('当前服务器')),
+				E('div', { 'class': 'oc-sw-head' }, _('端口')),
+				E('div', { 'class': 'oc-sw-head' }, _('用户组')),
 				E('div', { 'class': 'oc-sw-head oc-sw-actions' }, ''),
 				this.switchBody
 			]),
@@ -625,10 +719,17 @@ return view.extend({
 		s.tab('advanced', _('高级设置'));
 
 		s.taboption('general', form.Flag, 'auto', _('开机自动连接'));
-		var o = s.taboption('general', form.Value, 'uri', _('服务器地址'), _('完整 URL（https://host:443/path）；旧配置的 server 字段仍兼容'));
+		var o = s.taboption('general', form.Value, 'uri', _('服务器地址'), _('完整 URL（https://host:443/path）；旧配置的 server 字段仍兼容。端口与用户组会同步到 openconnect-ui'));
 		o.rmempty = false;
 		o.load = function(section_id) {
 			return uci.get('network', section_id, 'uri') || uci.get('network', section_id, 'server') || '';
+		};
+		o.write = function(section_id, value) {
+			var parsed = parseUri(value);
+
+			syncOwnExtras(section_id, value);
+			uci.set('network', section_id, 'uri', parsed ? buildUri(parsed) : value);
+			return Promise.resolve();
 		};
 		s.taboption('general', form.Value, 'username', _('用户名'));
 		o = s.taboption('general', form.Value, 'password', _('密码'), _('保存于 /etc/config/network（明文）'));
@@ -645,7 +746,14 @@ return view.extend({
 		s.taboption('advanced', form.Flag, 'pfs', _('要求 PFS'));
 		s.taboption('advanced', form.Value, 'mtu', _('TUN MTU'));
 		s.taboption('advanced', form.Value, 'authgroup', _('认证组'));
-		s.taboption('advanced', form.Value, 'usergroup', _('用户组'));
+		var o = s.taboption('advanced', form.Value, 'usergroup', _('用户组'), _('存 openconnect-ui，同时写 network.usergroup 交给 --usergroup'));
+		o.load = function(section_id) {
+			return uci.get('openconnect-ui', section_id, 'usergroup') || '';
+		};
+		o.write = function(section_id, value) {
+			writeGroup(section_id, value || '');
+			return Promise.resolve();
+		};
 		o = s.taboption('advanced', form.ListValue, 'token_mode', _('OTP 令牌'));
 		o.value('', _('无'));
 		o.value('totp', 'TOTP');

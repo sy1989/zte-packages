@@ -7,8 +7,13 @@
 # Config: /etc/config/openconnect-ui, sections of type 'vpn':
 #   config vpn '<network-interface-name>'
 #       option enable '1'
+#       option port '8443'              # 非 443 的端口（可空，空则沿用现有 uri）
+#       option usergroup 'group1'       # 用户组，写进 network.usergroup（--usergroup）
 #       list   servernames 'vpn.example.com'
 #       option servername_selected 'vpn.example.com'
+#
+# 每接口的附加属性（端口、用户组）是本包自己的配置，放在 openconnect-ui 里；
+# 生成给 proto 的 network.<section>.uri 只含 scheme://host[:port]，不带路径。
 #
 # Effective connection URL lives in network.<section>.uri; this helper keeps
 # uri/auto in sync and only restarts an interface when the URL actually changes.
@@ -61,6 +66,12 @@ is_enabled() {
 
 selected_changed() {
 	[ "$(uci -q get "$CFG_PKG.$SECTION.servername_selected")" != "$OLD_SELECTED" ]
+}
+
+# 本包自己的配置里是否显式写了某个选项（区分"空值"和"没配"）：
+# 写了就以此为准（空=用默认 443 / 无用户组），没写才回落到 network 里的旧值。
+has_own_opt() {
+	uci -q show "$CFG_PKG.$SECTION" 2>/dev/null | grep -q "^$CFG_PKG\.$SECTION\.$1="
 }
 
 # ---- uri 解析与构建（对齐 openconnect proto 的 uci 写法） --------------------
@@ -117,10 +128,13 @@ uri_hostport() {
 
 # openconnect-ui 的选中项 -> network.uri
 #
-# 完整 URL（带 scheme）原样写回；只写主机名时，scheme / 端口 / 路径沿用接口当前的
-# uri（以及旧配置的 port），所以在官方 proto 界面里配好的 :8443 或 /usergroup 不会
-# 因为切一次服务器就丢。接口显式配了 usergroup 的用户组由 --usergroup 传给
-# openconnect，此时不再继承旧 uri 的路径，避免两个来源打架。
+# uri 只留 scheme://host[:port]，不带路径：用户组属于本包自己的每接口属性，存在
+# openconnect-ui.<section>.usergroup，再由 selected_usergroup 写成 network.usergroup
+# （proto 用 --usergroup 传，和把组写进 URL 路径等价）。
+#
+# 端口占位优先级：条目本身（host:8443 或完整 URL）> openconnect-ui.<section>.port >
+# 现有 uri 里的端口 > 旧配置的 network.<section>.port。端口必须留在 uri 里，因为
+# proto 脚本在 uri 存在时会忽略 port 字段（[ -z "$uri" ] && uri="$server$port"）。
 selected_uri() {
 	selected="$1"
 
@@ -129,35 +143,81 @@ selected_uri() {
 			printf '\n'
 			return 0
 			;;
-		*://*)
-			printf '%s\n' "$selected"
-			return 0
-			;;
 	esac
 
 	uri_split "$selected"
+	sel_scheme="$U_SCHEME"
 	sel_host="$U_HOST"
 	sel_port="$U_PORT"
-	sel_path="$U_PATH"
 
 	uri_split "$(uci -q get "network.$SECTION.uri" 2>/dev/null)"
-	uri_scheme="${U_SCHEME:-https}"
-	uri_port="$U_PORT"
-	uri_path="$U_PATH"
+	cur_scheme="$U_SCHEME"
+	cur_port="$U_PORT"
 
-	[ -n "$uri_port" ] || uri_port="$(uci -q get "network.$SECTION.port" 2>/dev/null)"
+	if has_own_opt port; then
+		own_port="$(uci -q get "$CFG_PKG.$SECTION.port" 2>/dev/null)"
+		port="${sel_port:-$own_port}"
+	else
+		[ -n "$cur_port" ] || cur_port="$(uci -q get "network.$SECTION.port" 2>/dev/null)"
+		port="${sel_port:-$cur_port}"
+	fi
 
-	[ -n "$(uci -q get "network.$SECTION.usergroup" 2>/dev/null)" ] && uri_path=""
-
-	port="${sel_port:-$uri_port}"
-	path="${sel_path:-$uri_path}"
+	scheme="${sel_scheme:-${cur_scheme:-https}}"
 	host="$(uri_hostport "$sel_host" "$port")"
 
 	case "$host" in
-		"") printf '%s://%s\n' "$uri_scheme" "$path"; return 0 ;;
+		"") printf '\n'; return 0 ;;
 	esac
 
-	printf '%s://%s%s\n' "$uri_scheme" "$host" "$path"
+	printf '%s://%s\n' "$scheme" "$host"
+}
+
+# 选中项对应的用户组（不含前导斜杠），写入 network.usergroup 交给 --usergroup。
+# 优先级：条目里的完整 URL 路径 > openconnect-ui.<section>.usergroup >
+# 现有 network.usergroup > 现有 uri 的路径（兼容官方 proto 把组写在路径里的配置）。
+selected_usergroup() {
+	selected="$1"
+
+	uri_split "$selected"
+	entry_group="${U_PATH#/}"
+
+	if [ -n "$entry_group" ]; then
+		printf '%s\n' "$entry_group"
+		return 0
+	fi
+
+	if has_own_opt usergroup; then
+		uci -q get "$CFG_PKG.$SECTION.usergroup" 2>/dev/null
+		return 0
+	fi
+
+	proto_group="$(uci -q get "network.$SECTION.usergroup" 2>/dev/null)"
+
+	if [ -n "$proto_group" ]; then
+		printf '%s\n' "$proto_group"
+		return 0
+	fi
+
+	uri_split "$(uci -q get "network.$SECTION.uri" 2>/dev/null)"
+	printf '%s\n' "${U_PATH#/}"
+}
+
+# 用户组写回 network.usergroup；四个来源都为空时删掉，避免残留旧组。
+sync_usergroup() {
+	new_group="$1"
+	current_group="$(uci -q get "network.$SECTION.usergroup" 2>/dev/null)"
+
+	if [ "$new_group" = "$current_group" ]; then
+		return 0
+	fi
+
+	if [ -n "$new_group" ]; then
+		uci set "network.$SECTION.usergroup=$new_group"
+		log "synced network.$SECTION.usergroup=$new_group"
+	else
+		uci -q delete "network.$SECTION.usergroup"
+		log "cleared network.$SECTION.usergroup"
+	fi
 }
 
 # 旧配置可能仍带 server(+port)：跟着 uri 一起更新，免得 uri 哪天被清掉后回落到旧主机。
@@ -195,6 +255,7 @@ sync_network() {
 	fi
 
 	uri="$(selected_uri "$SELECTED_VALUE")"
+	group="$(selected_usergroup "$SELECTED_VALUE")"
 
 	if [ -n "$uri" ]; then
 		uci set "network.$SECTION.uri=$uri"
@@ -209,9 +270,10 @@ sync_network() {
 	fi
 
 	sync_legacy_server "$uri"
+	sync_usergroup "$group"
 
 	uci commit network
-	log "synced network.$SECTION uri=$uri auto=$(uci -q get "network.$SECTION.auto")"
+	log "synced network.$SECTION uri=$uri usergroup=${group:--} auto=$(uci -q get "network.$SECTION.auto")"
 }
 
 sync_network_no_commit() {
@@ -220,6 +282,7 @@ sync_network_no_commit() {
 	fi
 
 	uri="$(selected_uri "$SELECTED_VALUE")"
+	group="$(selected_usergroup "$SELECTED_VALUE")"
 
 	if [ -n "$uri" ]; then
 		uci set "network.$SECTION.uri=$uri"
@@ -234,8 +297,9 @@ sync_network_no_commit() {
 	fi
 
 	sync_legacy_server "$uri"
+	sync_usergroup "$group"
 
-	log "staged network.$SECTION uri=$uri auto=$ENABLE_VALUE"
+	log "staged network.$SECTION uri=$uri usergroup=${group:--} auto=$ENABLE_VALUE"
 }
 
 stop_vpn() {
@@ -319,6 +383,9 @@ apply_current_section() {
 	SELECTED_VALUE="$(uci -q get "$CFG_PKG.$SECTION.servername_selected")"
 	ENABLE_VALUE="$(uci -q get "$CFG_PKG.$SECTION.enable")"
 	old_uri="$(uci -q get "network.$SECTION.uri")"
+	old_group="$(uci -q get "network.$SECTION.usergroup")"
+	new_uri="$(selected_uri "$SELECTED_VALUE")"
+	new_group="$(selected_usergroup "$SELECTED_VALUE")"
 
 	sync_network
 
@@ -327,9 +394,7 @@ apply_current_section() {
 		return $?
 	fi
 
-	new_uri="$(selected_uri "$SELECTED_VALUE")"
-
-	if [ "$old_uri" != "$new_uri" ]; then
+	if [ "$old_uri" != "$new_uri" ] || [ "$old_group" != "$new_group" ]; then
 		restart_vpn
 	else
 		ensure_vpn_up
@@ -352,9 +417,11 @@ plan_current_section_action() {
 	SELECTED_VALUE="$(uci -q get "$CFG_PKG.$SECTION.servername_selected")"
 	ENABLE_VALUE="$(uci -q get "$CFG_PKG.$SECTION.enable")"
 	old_uri="$2"
-	old_auto="$3"
-	was_up="$4"
+	old_group="$3"
+	old_auto="$4"
+	was_up="$5"
 	new_uri="$(selected_uri "$SELECTED_VALUE")"
+	new_group="$(selected_usergroup "$SELECTED_VALUE")"
 	want_auto=0
 
 	if [ "$ENABLE_VALUE" = "1" ]; then
@@ -367,7 +434,7 @@ plan_current_section_action() {
 		else
 			printf '%s\n' noop
 		fi
-	elif [ "$old_uri" != "$new_uri" ]; then
+	elif [ "$old_uri" != "$new_uri" ] || [ "$old_group" != "$new_group" ]; then
 		printf '%s\n' restart
 	elif [ "$old_auto" = "$want_auto" ] && [ "$was_up" = "1" ]; then
 		printf '%s\n' noop
@@ -402,10 +469,19 @@ apply_all() {
 	: > "$plan_file"
 
 	for section in $sections; do
+		# 只带 port/usergroup（由页面表单创建、还没配服务器列表）的 section 不参与
+		# uri 同步，否则会把 network.<接口>.uri 清掉。
+		selected="$(uci -q get "$CFG_PKG.$section.servername_selected" 2>/dev/null)"
+		if [ -z "$selected" ]; then
+			log "skip $section: no servername_selected"
+			continue
+		fi
+
 		old_uri="$(uci -q get "network.$section.uri")"
+		old_group="$(uci -q get "network.$section.usergroup")"
 		old_auto="$(network_auto_value "$section")"
 		was_up="$(interface_is_up "$section" && printf 1 || printf 0)"
-		action="$(plan_current_section_action "$section" "$old_uri" "$old_auto" "$was_up")"
+		action="$(plan_current_section_action "$section" "$old_uri" "$old_group" "$old_auto" "$was_up")"
 		printf '%s %s\n' "$section" "$action" >> "$plan_file"
 		sync_current_section_network "$section"
 	done
