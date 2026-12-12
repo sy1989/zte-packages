@@ -2,14 +2,18 @@
 'require rpc';
 'require poll';
 'require form';
-'require fs';
 'require uci';
 'require ui';
 'require view';
 'require dom';
 
-var SWITCH_INIT = '/etc/init.d/openconnect-ui';
-var SECTION_RE = /^[A-Za-z0-9_]+$/;
+/*
+ * network 里的连接地址是 openconnect proto 的写法：
+ *   uri='https://host[:port][/usergroup]'   （luci-proto-openconnect 只写这个）
+ *   server='host' + port='443'              （旧配置 / 命令行写法，uri 优先）
+ * 官方 proto 没有独立的 usergroup 字段，--usergroup 值就在 uri 路径里，
+ * 所以这里只取主机名用于显示和匹配，端口与路径由本页写回时沿用。
+ */
 
 function switchList(value) {
 	if (Array.isArray(value))
@@ -21,74 +25,6 @@ function switchList(value) {
 	return [ value ];
 }
 
-/*
- * 每接口的附加属性（端口、用户组）是本包自己的配置，存在 openconnect-ui 里；
- * network 的 uri 只留 scheme://host[:port]，用户组写 network.usergroup（--usergroup）。
- * 选项没配（而不是空值）时才从 network 现有 uri / usergroup 里认领一次，
- * 页面保存后就以 openconnect-ui 为准。
- */
-function rowExtras(section, name) {
-	var parsed = parseUri(uci.get('network', name, 'uri'));
-	var port = '';
-	var group = '';
-
-	if (section && section.port !== undefined)
-		port = section.port;
-	else if (parsed)
-		port = parsed.port;
-
-	if (section && section.usergroup !== undefined)
-		group = section.usergroup;
-	else if (parsed && parsed.path)
-		group = parsed.path.replace(/^\//, '');
-	else
-		group = uci.get('network', name, 'usergroup') || '';
-
-	return { port: port, usergroup: group };
-}
-
-function switchRowFromSection(section) {
-	var servernames = switchList(section.servernames).slice();
-	var stored = section.servername_selected || '';
-	var actual = currentServer(section['.name']);
-	var extras = rowExtras(section, section['.name']);
-
-	/*
-	 * 官方 luci-proto-openconnect / 命令行可能改过 uri，此时 openconnect-ui 里的
-	 * servername_selected 已过期。以接口实际连接的地址为准，并把它并进列表，
-	 * 否则页面上点一次保存就会把用户刚改的服务器覆盖回去。
-	 */
-	if (actual && serverHost(actual) !== serverHost(stored)) {
-		if (servernames.indexOf(actual) < 0 && !servernames.some(function(name) { return serverHost(name) === serverHost(actual); }))
-			servernames.push(actual);
-
-		stored = actual;
-	}
-
-	return {
-		name: section['.name'],
-		enable: section.enable === '1',
-		servernames: servernames,
-		selected: pickSelected(servernames, stored),
-		port: extras.port,
-		usergroup: extras.usergroup,
-		menuOpen: false,
-		deleted: false
-	};
-}
-
-function sortSwitchRows(rows) {
-	rows.sort(function(a, b) { return a.name.localeCompare(b.name); });
-	return rows;
-}
-
-/*
- * network 里的连接地址是 openconnect proto 的写法：
- *   uri='https://host[:port][/usergroup]'   （luci-proto-openconnect 只写这个）
- *   server='host' + port='443'              （旧配置 / 命令行写法，uri 优先）
- * 官方 proto 没有独立的 usergroup 字段，--usergroup 值就在 uri 路径里，
- * 所以这里只取主机名用于显示和匹配，端口与路径由 switch helper 写回时沿用。
- */
 function parseUri(value) {
 	var raw = String(value || '').trim();
 
@@ -113,20 +49,58 @@ function parseUri(value) {
 	};
 }
 
-function serverHost(value) {
-	var parsed = parseUri(value);
-
-	return parsed ? parsed.host : String(value || '').trim();
-}
-
-/* 拼回 scheme://host[:port]，不带路径（用户组单独存） */
-function buildUri(parsed) {
+/* 拼回 scheme://host[:port][path]，path 由调用方决定带不带 */
+function composeUri(parsed) {
 	var host = parsed.host;
 
 	if (host.indexOf(':') >= 0 && host.charAt(0) != '[')
 		host = '[' + host + ']';
 
-	return '%s://%s%s'.format(parsed.scheme || 'https', host, parsed.port ? ':' + parsed.port : '');
+	return '%s://%s%s%s'.format(parsed.scheme || 'https', host,
+		parsed.port ? ':' + parsed.port : '', parsed.path || '');
+}
+
+/* 接口当前的服务器，统一成 host[:port]（不带协议头），用作下拉框的值 */
+function currentServer(name) {
+	var parsed = parseUri(uci.get('network', name, 'uri'));
+
+	if (parsed && parsed.host)
+		return parsed.port ? '%s:%s'.format(parsed.host, parsed.port) : parsed.host;
+
+	var server = uci.get('network', name, 'server') || '';
+	var port = uci.get('network', name, 'port') || '';
+
+	return server ? (port ? '%s:%s'.format(server, port) : server) : '';
+}
+
+/* 已知服务器：openconnect-ui 里记的列表 + 接口当前地址，去重后按主机名排序 */
+function knownServers(name) {
+	var list = [];
+	var seen = {};
+
+	function add(value) {
+		var label = currentServerLabel(value);
+
+		if (!label || seen[label])
+			return;
+
+		seen[label] = true;
+		list.push(label);
+	}
+
+	switchList(uci.get('openconnect-ui', name, 'servernames')).forEach(add);
+	add(currentServer(name));
+
+	return list.sort();
+}
+
+function currentServerLabel(value) {
+	var parsed = parseUri(value);
+
+	if (!parsed || !parsed.host)
+		return '';
+
+	return parsed.port ? '%s:%s'.format(parsed.host, parsed.port) : parsed.host;
 }
 
 function ensureUiSection(name) {
@@ -135,8 +109,40 @@ function ensureUiSection(name) {
 }
 
 /*
+ * init 脚本的 apply-all 会用 openconnect-ui.<接口>.enable 回写 network.auto，
+ * 没写这个选项时会被当成“不启用”而把接口 ifdown 掉。页面里“自动连接”列是唯一
+ * 开关，所以每碰一次 section 就把它的值镜像进去。
+ */
+function mirrorAuto(name) {
+	var auto = uci.get('network', name, 'auto');
+
+	ensureUiSection(name);
+	uci.set('openconnect-ui', name, 'enable', (auto === '0' || auto === 0) ? '0' : '1');
+}
+
+/* 把选中的服务器记进 openconnect-ui，供 init 脚本 / 下次打开页面使用 */
+function rememberServer(name, selected, keep) {
+	var list = knownServers(name);
+
+	[ selected, keep ].forEach(function(item) {
+		var label = currentServerLabel(item);
+
+		if (label && list.indexOf(label) < 0)
+			list.push(label);
+	});
+
+	ensureUiSection(name);
+	uci.set('openconnect-ui', name, 'servernames', list.sort());
+
+	if (selected && currentServerLabel(selected))
+		uci.set('openconnect-ui', name, 'servername_selected', currentServerLabel(selected));
+
+	mirrorAuto(name);
+}
+
+/*
  * 用户组：openconnect-ui 是我们的配置源，network.usergroup 是给 proto 的副本
- * （--usergroup）。helper 在应用服务器切换时会再同步一次，值相同，不会打架。
+ * （--usergroup）。init 脚本在应用服务器切换时会再同步一次，值相同，不会打架。
  */
 function writeGroup(name, group) {
 	ensureUiSection(name);
@@ -148,42 +154,73 @@ function writeGroup(name, group) {
 		uci.remove('network', name, 'usergroup');
 }
 
-/* 表单里改 uri 时，把端口和用户组同步进 openconnect-ui（我们的配置） */
+/* 只换主机（下拉框切换），端口与用户组路径沿用接口当前值 */
+function applyServer(name, value) {
+	var picked = parseUri(value);
+	var host = picked ? picked.host : '';
+
+	if (!host)
+		return;
+
+	var old = uci.get('network', name, 'uri') || '';
+	var oldLabel = currentServerLabel(old);
+	var cur = parseUri(old) || { scheme: '', host: '', port: '', path: '' };
+	var uri = composeUri({
+		scheme: cur.scheme || (picked && picked.scheme) || 'https',
+		host: host,
+		port: (picked && picked.port) || cur.port || '',
+		path: cur.path || ''
+	});
+
+	if (uri === old)
+		return;
+
+	uci.set('network', name, 'uri', uri);
+
+	var port = (picked && picked.port) || cur.port || '';
+	var group = (cur.path || '').replace(/^\//, '');
+
+	ensureUiSection(name);
+	uci.set('openconnect-ui', name, 'port', port);
+	rememberServer(name, value, oldLabel);   /* 旧服务器留在列表里，方便切回去 */
+	writeGroup(name, group);
+}
+
+/* 表单里改完整 URL 时，把端口和用户组同步进 openconnect-ui（我们的配置） */
 function syncOwnExtras(name, uri) {
 	var parsed = parseUri(uri);
+	var oldLabel = currentServerLabel(uci.get('network', name, 'uri'));
 
 	ensureUiSection(name);
 	uci.set('openconnect-ui', name, 'port', (parsed && parsed.port) || '');
 	writeGroup(name, (parsed && parsed.path) ? parsed.path.replace(/^\//, '') : '');
+
+	if (parsed && parsed.host)
+		rememberServer(name, composeUri({ scheme: parsed.scheme, host: parsed.host, port: parsed.port, path: '' }), oldLabel);
 }
 
-function pickSelected(list, value) {
-	if (!value)
-		return list[0] || '';
-
-	if (list.indexOf(value) >= 0)
-		return value;
-
-	var host = serverHost(value);
-
-	for (var i = 0; i < list.length; i++)
-		if (host && serverHost(list[i]) === host)
-			return list[i];
-
-	return value;
-}
-
-/* 接口当前的服务器：uri 优先，退回旧配置的 server(+port) */
-function currentServer(name) {
+/* 端口单独改时只替换 uri 里的端口，保留 scheme/host/用户组路径 */
+function setUriPort(name, port) {
 	var parsed = parseUri(uci.get('network', name, 'uri'));
+	var scheme = 'https';
+	var host = '';
+	var path = '';
 
-	if (parsed)
-		return parsed.host;
+	if (parsed) {
+		scheme = parsed.scheme || scheme;
+		host = parsed.host;
+		path = parsed.path || '';
+	} else {
+		host = uci.get('network', name, 'server') || '';
+	}
 
-	var server = uci.get('network', name, 'server') || '';
-	var port = uci.get('network', name, 'port') || '';
+	if (!host)
+		return;
 
-	return server ? (port ? '%s:%s'.format(server, port) : server) : '';
+	uci.set('network', name, 'uri', composeUri({ scheme: scheme, host: host, port: port || '', path: path }));
+
+	ensureUiSection(name);
+	uci.set('openconnect-ui', name, 'port', port || '');
 }
 
 var callStatus = rpc.declare({
@@ -233,6 +270,46 @@ function batchAvg(ops, batches) {
 	return (ops && batches) ? (ops / batches).toFixed(1) : '-';
 }
 
+/*
+ * 表格里的「服务器」列：每行一个下拉框，选项是该接口已知的服务器列表。
+ * 选中即把 network.uri 改到那台机器（端口、用户组沿用），提交由页面上的
+ * 「保存并应用」统一完成。
+ */
+var ServerSelect = form.ListValue.extend({
+	__name__: 'CBI.ServerSelect',
+
+	cfgvalue: function(section_id) {
+		return currentServer(section_id);
+	},
+
+	renderWidget: function(section_id, option_index, cfgvalue) {
+		var servers = knownServers(section_id);
+		var value = cfgvalue || '';
+
+		this.keylist = [];
+		this.vallist = [];
+
+		if (!servers.length)
+			this.value('', _('未设置'));
+
+		for (var i = 0; i < servers.length; i++)
+			this.value(servers[i], servers[i]);
+
+		/* 当前值不在列表里（例如刚手填了别的地址）时补一个，避免下拉框显示空白 */
+		if (value && servers.indexOf(value) < 0)
+			this.value(value, value);
+
+		return this.super('renderWidget', [ section_id, option_index, cfgvalue ]);
+	},
+
+	write: function(section_id, value) {
+		if (value)
+			applyServer(section_id, value);
+
+		return Promise.resolve();
+	}
+});
+
 return view.extend({
 	handleCommand: function(name, ifc) {
 		return callAction(name, ifc).then(function() {
@@ -240,273 +317,6 @@ return view.extend({
 		}).catch(function(e) {
 			ui.addNotification(null, E('p', {}, _('命令执行失败：%s').format(e.message || e)), 'error');
 		});
-	},
-
-	/* ---------------- 服务器切换（移植自 luci-app-myvpns） ---------------- */
-
-	closeSwitchMenus: function() {
-		var changed = false;
-		for (var i = 0; i < this.switchRows.length; i++) {
-			if (this.switchRows[i].menuOpen) {
-				this.switchRows[i].menuOpen = false;
-				changed = true;
-			}
-		}
-		if (changed)
-			this.renderSwitchRows();
-	},
-
-	readSwitchRows: function() {
-		var self = this;
-		var known = {};
-		var rows = [];
-
-		(uci.sections('openconnect-ui', 'vpn') || []).forEach(function(section) {
-			known[section['.name']] = true;
-			rows.push(switchRowFromSection(section));
-		});
-
-		uci.sections('network', 'interface').forEach(function(section) {
-			var name = section['.name'];
-			if (section.proto !== 'openconnect' || known[name])
-				return;
-
-			var selected = currentServer(name);
-			var extras = rowExtras(null, name);
-
-			rows.push({
-				name: name,
-				enable: uci.get('network', name, 'auto') !== '0',
-				servernames: selected ? [ selected ] : [],
-				selected: selected,
-				port: extras.port,
-				usergroup: extras.usergroup,
-				menuOpen: false,
-				deleted: false
-			});
-		});
-
-		this.switchOriginal = {};
-		this.switchRows = sortSwitchRows(rows);
-		this.switchRows.forEach(function(row) {
-			self.switchOriginal[row.name] = { selected: row.selected, enable: row.enable };
-		});
-	},
-
-	renderSwitchRows: function() {
-		var active = this.switchRows.filter(function(row) { return !row.deleted; });
-		var cells = [].concat.apply([], active.map(this.renderSwitchRow.bind(this)));
-		dom.content(this.switchBody, cells);
-	},
-
-	renderSwitchRow: function(row) {
-		var self = this;
-		var serverInput = E('input', { 'class': 'cbi-input-text', 'placeholder': _('主机名或完整 URL') });
-		var items = row.servernames.map(function(servername) {
-			return E('div', { 'class': 'oc-combo-item' }, [
-				E('button', {
-					'type': 'button',
-					'class': 'btn oc-combo-label',
-					'click': function(ev) {
-						ev.stopPropagation();
-						self.selectSwitchServer(row, servername);
-					}
-				}, servername),
-				E('button', {
-					'type': 'button',
-					'class': 'btn cbi-button cbi-button-remove oc-combo-remove',
-					'click': function(ev) {
-						ev.stopPropagation();
-						self.removeSwitchServer(row, servername);
-					}
-				}, '-')
-			]);
-		});
-
-		if (!items.length)
-			items.push(E('div', { 'class': 'oc-combo-item' },
-				[ E('span', { 'class': 'oc-combo-label' }, _('暂无服务器')) ]));
-
-		items.push(E('div', { 'class': 'oc-combo-add' }, [
-			serverInput,
-			E('button', {
-				'type': 'button',
-				'class': 'btn cbi-button cbi-button-add',
-				'click': function(ev) {
-					ev.stopPropagation();
-					self.addSwitchServer(row, serverInput);
-				}
-			}, '+')
-		]));
-
-		var combo = E('div', {
-			'class': 'oc-combo',
-			'click': function(ev) { ev.stopPropagation(); }
-		}, [
-			E('button', {
-				'type': 'button',
-				'class': 'btn cbi-button oc-combo-toggle',
-				'click': function(ev) {
-					ev.stopPropagation();
-					row.menuOpen = !row.menuOpen;
-					self.renderSwitchRows();
-				}
-			}, [
-				E('span', {}, row.selected || _('未选择')),
-				E('span', {}, row.menuOpen ? '▲' : '▼')
-			]),
-			row.menuOpen ? E('div', { 'class': 'oc-combo-menu' }, items) : ''
-		]);
-
-		return [
-			E('div', { 'class': 'oc-switch-cell' }, [
-				E('input', {
-					'type': 'checkbox',
-					'checked': row.enable ? 'checked' : null,
-					'change': function(ev) { row.enable = ev.target.checked; }
-				})
-			]),
-			E('div', { 'class': 'oc-switch-cell' }, [ row.name ]),
-			E('div', { 'class': 'oc-switch-cell' }, [ combo ]),
-			E('div', { 'class': 'oc-switch-cell' }, [
-				E('input', {
-					'class': 'cbi-input-text',
-					'placeholder': '443',
-					'value': row.port || '',
-					'change': function(ev) { row.port = (ev.target.value || '').trim(); }
-				})
-			]),
-			E('div', { 'class': 'oc-switch-cell' }, [
-				E('input', {
-					'class': 'cbi-input-text',
-					'placeholder': _('无'),
-					'value': row.usergroup || '',
-					'change': function(ev) { row.usergroup = (ev.target.value || '').trim(); }
-				})
-			]),
-			E('div', { 'class': 'oc-switch-cell oc-switch-actions' }, [
-				E('button', {
-					'type': 'button',
-					'class': 'btn cbi-button cbi-button-remove',
-					'click': ui.createHandlerFn(self, 'deleteSwitchRow', row)
-				}, _('删除'))
-			])
-		];
-	},
-
-	addSwitchRow: function(select) {
-		var name = select && select.value;
-		if (!name)
-			return;
-
-		for (var i = 0; i < this.switchRows.length; i++) {
-			if (this.switchRows[i].name === name) {
-				this.switchRows[i].deleted = false;
-				this.renderSwitchRows();
-				return;
-			}
-		}
-
-		var selected = currentServer(name);
-		var extras = rowExtras(null, name);
-
-		this.switchRows.push({
-			name: name,
-			enable: false,
-			servernames: selected ? [ selected ] : [],
-			selected: selected,
-			port: extras.port,
-			usergroup: extras.usergroup,
-			menuOpen: false,
-			deleted: false
-		});
-		sortSwitchRows(this.switchRows);
-		this.renderSwitchRows();
-	},
-
-	selectSwitchServer: function(row, servername) {
-		row.selected = servername;
-		row.menuOpen = false;
-		this.renderSwitchRows();
-	},
-
-	addSwitchServer: function(row, input) {
-		var servername = (input.value || '').trim();
-		if (!servername)
-			return;
-
-		if (row.servernames.indexOf(servername) === -1)
-			row.servernames.push(servername);
-
-		row.selected = servername;
-		row.menuOpen = true;
-		input.value = '';
-		this.renderSwitchRows();
-	},
-
-	removeSwitchServer: function(row, servername) {
-		var index = row.servernames.indexOf(servername);
-		if (index === -1)
-			return;
-
-		row.servernames.splice(index, 1);
-		if (row.selected === servername)
-			row.selected = row.servernames[0] || '';
-
-		this.renderSwitchRows();
-	},
-
-	deleteSwitchRow: function(row) {
-		row.deleted = true;
-		this.renderSwitchRows();
-	},
-
-	writeSwitchConfig: function() {
-		var self = this;
-		var current = {};
-
-		this.switchRows.forEach(function(row) {
-			if (row.deleted) {
-				if (self.switchOriginal[row.name])
-					uci.remove('openconnect-ui', row.name);
-				return;
-			}
-
-			current[row.name] = true;
-			if (!uci.get('openconnect-ui', row.name))
-				uci.add('openconnect-ui', 'vpn', row.name);
-
-			uci.set('openconnect-ui', row.name, 'enable', row.enable ? '1' : '0');
-			uci.set('openconnect-ui', row.name, 'servernames', row.servernames);
-			uci.set('openconnect-ui', row.name, 'port', row.port || '');
-			uci.set('openconnect-ui', row.name, 'usergroup', row.usergroup || '');
-
-			if (row.selected)
-				uci.set('openconnect-ui', row.name, 'servername_selected', row.selected);
-			else
-				uci.unset('openconnect-ui', row.name, 'servername_selected');
-		});
-
-		Object.keys(this.switchOriginal).forEach(function(name) {
-			if (!current[name] && uci.get('openconnect-ui', name))
-				uci.remove('openconnect-ui', name);
-		});
-
-		return uci.save();
-	},
-
-	handleSwitchSave: function() {
-		return this.writeSwitchConfig();
-	},
-
-	handleSwitchSaveApply: function() {
-		return this.writeSwitchConfig()
-			.then(function() { return ui.changes.apply(); })
-			.then(function() { return fs.exec(SWITCH_INIT, [ 'reload' ]); })
-			.then(function() { window.location.reload(); })
-			.catch(function(e) {
-				ui.addNotification(null, E('p', {}, _('保存并应用失败：%s').format(e.message || e)), 'error');
-			});
 	},
 
 	load: function() {
@@ -610,6 +420,8 @@ return view.extend({
 		var self = this;
 		var prevRates = {};   /* ifc -> 上一轮计数（算速率用） */
 		var prevTime = Date.now();
+		var uriLoaded = {};   /* 弹窗里“服务器地址”渲染时的原值，用于判断是否被人改过 */
+		var portLoaded = {};
 
 		var connWrap = E('div', {});
 		var logBody = E('pre', { 'style': 'max-height:220px; overflow:auto; font-size:small' }, [ _('加载中…') ]);
@@ -638,86 +450,19 @@ return view.extend({
 			logBody
 		]);
 
-		/* 服务器切换卡片 */
-		this.readSwitchRows();
-		this.switchBody = E('div', { 'style': 'display:contents' });
-		this.switchOutside = this.closeSwitchMenus.bind(this);
-		document.addEventListener('click', this.switchOutside);
+		var map = new form.Map('network', _('OpenConnect VPN'),
+			_('每个 proto=openconnect 的接口是一条独立的客户端连接（各自的 openconnect 进程与遥测）。'));
 
-		var ifaceSelect = E('select', { 'class': 'cbi-input-select' });
-		var switchNames = {};
-		this.switchRows.forEach(function(row) { switchNames[row.name] = true; });
-		uci.sections('network', 'interface').forEach(function(section) {
-			if (section.proto !== 'openconnect' || switchNames[section['.name']])
-				return;
-			ifaceSelect.appendChild(E('option', { 'value': section['.name'] }, section['.name']));
-		});
-
-		var switchCard = E('div', { 'class': 'cbi-map', 'style': 'margin-bottom:1em' }, [
-			E('style', [
-				'.oc-sw-grid{display:grid;grid-template-columns:70px 130px minmax(220px,1fr) 68px 110px 80px;column-gap:12px;row-gap:8px;align-items:center}',
-				'.oc-sw-head{font-weight:bold;border-bottom:1px solid var(--border-color-low,#ddd);padding-bottom:4px}',
-				'.oc-sw-actions{text-align:right}',
-				'.oc-combo{position:relative;min-width:0}',
-				'.oc-combo-toggle{width:100%;text-align:left;display:flex;justify-content:space-between;align-items:center}',
-				'.oc-combo-menu{position:absolute;z-index:20;left:0;right:0;margin-top:2px;background:var(--background-color-high,#fff);border:1px solid var(--border-color-medium,#ccc);box-shadow:0 2px 8px rgba(0,0,0,.16)}',
-				'.oc-combo-item{display:flex;align-items:center;gap:4px;padding:4px}',
-				'.oc-combo-item:hover{background:var(--background-color-medium,#f3f3f3)}',
-				'.oc-combo-label{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}',
-				'.oc-combo-remove{min-width:2.4em}',
-				'.oc-combo-add{display:flex;gap:4px;padding:4px;border-top:1px solid var(--border-color-low,#ddd)}',
-				'.oc-combo-add .cbi-input-text{min-width:0;flex:1}',
-				'@media(max-width:700px){.oc-sw-grid{grid-template-columns:44px 80px minmax(140px,1fr) 56px 84px 56px;column-gap:6px}}'
-			].join('\n')),
-			E('h3', {}, _('服务器切换')),
-			E('div', { 'class': 'cbi-section-descr' },
-				_('为每个接口维护服务器列表、端口与用户组；这些附加属性存在 /etc/config/openconnect-ui。保存并应用只写 network 的 uri（scheme://host[:port]）与 usergroup，URL 或用户组变化时才重连。')),
-			E('div', { 'class': 'oc-sw-grid' }, [
-				E('div', { 'class': 'oc-sw-head' }, _('启用')),
-				E('div', { 'class': 'oc-sw-head' }, _('接口')),
-				E('div', { 'class': 'oc-sw-head' }, _('当前服务器')),
-				E('div', { 'class': 'oc-sw-head' }, _('端口')),
-				E('div', { 'class': 'oc-sw-head' }, _('用户组')),
-				E('div', { 'class': 'oc-sw-head oc-sw-actions' }, ''),
-				this.switchBody
-			]),
-			E('div', { 'style': 'display:flex;gap:6px;align-items:center;margin:8px 0' }, [
-				ifaceSelect,
-				E('button', {
-					'type': 'button',
-					'class': 'btn cbi-button cbi-button-add',
-					'click': ui.createHandlerFn(this, 'addSwitchRow', ifaceSelect)
-				}, _('添加接口'))
-			]),
-			E('div', { 'style': 'display:flex;gap:6px' }, [
-				E('button', {
-					'type': 'button',
-					'class': 'btn cbi-button cbi-button-neutral',
-					'click': ui.createHandlerFn(this, 'handleSwitchSave')
-				}, _('仅保存')),
-				E('button', {
-					'type': 'button',
-					'class': 'btn cbi-button cbi-button-apply',
-					'click': ui.createHandlerFn(this, 'handleSwitchSaveApply')
-				}, _('保存并应用'))
-			])
-		]);
-		this.renderSwitchRows();
-
-		var map = new form.Map('network', _('OpenConnect VPN 接口'),
-			_('每个 proto=openconnect 的接口都是一条独立的客户端连接（各自的 openconnect 进程与遥测）。ZXSEC 硬件记录层在协商出 DTLS1.2 / CSTP TLS1.2+ AES-GCM 时自动接管，无需额外开关。'));
-
-		var s = map.section(form.GridSection, 'interface', _('VPN 接口'),
-			_('第一列的 Name 就是 network 里的接口名（如 vpn0、op-sg），新增时先填名字；服务器切换、证书、日志和遥测都用这个名字定位接口。'));
+		var s = map.section(form.GridSection, 'interface', _('VPN 接口'));
 		/*
 		 * 不能设成匿名 section：LuCI 的 GridSection 只对命名 section 渲染 Name 列，
 		 * 匿名时表格里看不到 network 的接口名（vpn0 / op-sg 之类），新增时也没法
-		 * 指定名字，只能由 UCI 自动编号。接口名是遥测、证书、日志和服务器切换
-		 * 共用的标识，必须显式可见、可填。
+		 * 指定名字，只能由 UCI 自动编号。接口名是遥测、证书、日志共用标识。
 		 */
 		s.anonymous = false;
 		s.addremove = true;
 		s.modaltitle = _('OpenConnect 接口');
+		s.nodescriptions = true;   /* 表格里不要那行说明文字，太占位、还会撑歪各列 */
 		s.filter = function(section_id) {
 			return uci.get('network', section_id, 'proto') == 'openconnect';
 		};
@@ -725,23 +470,61 @@ return view.extend({
 		s.tab('general', _('基本设置'));
 		s.tab('advanced', _('高级设置'));
 
-		s.taboption('general', form.Flag, 'auto', _('开机自动连接'));
-		var o = s.taboption('general', form.Value, 'uri', _('服务器地址'), _('完整 URL（https://host:443/path）；旧配置的 server 字段仍兼容。端口与用户组会同步到 openconnect-ui'));
+		/* ---- 表格里只留四列：名称 / 自动连接 / 服务器 / 用户名 ---- */
+
+		var o = s.taboption('general', form.Flag, 'auto', _('自动连接'));
+		o.width = '80px';
+		o.write = function(section_id, value) {
+			var auto = (value === '0' || value === 0) ? '0' : '1';
+
+			uci.set('network', section_id, 'auto', auto);
+
+			/* 有 openconnect-ui section 就顺手同步，避免 init 脚本按旧值回写 auto */
+			if (uci.get('openconnect-ui', section_id))
+				uci.set('openconnect-ui', section_id, 'enable', auto);
+
+			return Promise.resolve();
+		};
+
+		o = s.taboption('general', ServerSelect, 'server', _('服务器'));
+		o.width = '40%';
+		o.rmempty = false;
+		o.placeholder = _('选择或添加');
+
+		o = s.taboption('general', form.Value, 'username', _('用户名'));
+		o.width = '22%';
+
+		/* ---- 以下都只在“编辑”弹窗里出现 ---- */
+
+		o = s.taboption('general', form.Value, 'uri', _('服务器地址'),
+			_('完整 URL，如 https://host:8443/staff（路径即用户组）。填了就以它为准，优先于上面的下拉框。'));
+		o.modalonly = true;
 		o.rmempty = false;
 		o.load = function(section_id) {
-			return uci.get('network', section_id, 'uri') || uci.get('network', section_id, 'server') || '';
+			var value = uci.get('network', section_id, 'uri') || uci.get('network', section_id, 'server') || '';
+
+			uriLoaded[section_id] = value;
+			return value;
 		};
 		o.write = function(section_id, value) {
+			/* 没动过就跳过，免得把上面下拉框刚选好的服务器又覆盖回去 */
+			if (value === (uriLoaded[section_id] || ''))
+				return Promise.resolve();
+
 			var parsed = parseUri(value);
 
 			syncOwnExtras(section_id, value);
-			uci.set('network', section_id, 'uri', parsed ? buildUri(parsed) : value);
+			uci.set('network', section_id, 'uri', parsed ? composeUri(parsed) : value);
+
 			return Promise.resolve();
 		};
-		s.taboption('general', form.Value, 'username', _('用户名'));
-		o = s.taboption('general', form.Value, 'password', _('密码'), _('保存于 /etc/config/network（明文）'));
+
+		o = s.taboption('general', form.Value, 'password', _('密码'));
+		o.modalonly = true;
 		o.password = true;
+
 		o = s.taboption('general', form.ListValue, 'vpn_protocol', _('模拟客户端'));
+		o.modalonly = true;
 		o.value('', _('自动'));
 		o.value('anyconnect', 'Cisco AnyConnect');
 		o.value('nc', 'Juniper');
@@ -749,11 +532,29 @@ return view.extend({
 		o.value('f5', 'F5');
 		o.value('fortinet', 'Fortinet');
 
-		s.taboption('advanced', form.Flag, 'no_dtls', _('禁用 DTLS'), _('仅用 TCP 通道；ZXSEC 对两个通道都生效'));
-		s.taboption('advanced', form.Flag, 'pfs', _('要求 PFS'));
-		s.taboption('advanced', form.Value, 'mtu', _('TUN MTU'));
-		s.taboption('advanced', form.Value, 'authgroup', _('认证组'));
-		var o = s.taboption('advanced', form.Value, 'usergroup', _('用户组'), _('存 openconnect-ui，同时写 network.usergroup 交给 --usergroup'));
+		o = s.taboption('advanced', form.Value, 'uri_port', _('端口'),
+			_('留空 = 443。改这里会写回服务器地址里的端口，用户组路径不变。'));
+		o.modalonly = true;
+		o.datatype = 'port';
+		o.placeholder = '443';
+		o.load = function(section_id) {
+			var parsed = parseUri(uci.get('network', section_id, 'uri'));
+			var value = (parsed && parsed.port) || '';
+
+			portLoaded[section_id] = value;
+			return value;
+		};
+		o.write = function(section_id, value) {
+			if ((value || '') === (portLoaded[section_id] || ''))
+				return Promise.resolve();
+
+			setUriPort(section_id, value || '');
+			return Promise.resolve();
+		};
+
+		o = s.taboption('advanced', form.Value, 'usergroup', _('用户组'),
+			_('写 network.usergroup，交给 --usergroup；同时存 openconnect-ui。'));
+		o.modalonly = true;
 		o.load = function(section_id) {
 			return uci.get('openconnect-ui', section_id, 'usergroup') || '';
 		};
@@ -761,24 +562,45 @@ return view.extend({
 			writeGroup(section_id, value || '');
 			return Promise.resolve();
 		};
+
+		o = s.taboption('advanced', form.Flag, 'no_dtls', _('禁用 DTLS'), _('只走 TCP(CSTP) 通道'));
+		o.modalonly = true;
+
+		o = s.taboption('advanced', form.Flag, 'pfs', _('要求 PFS'));
+		o.modalonly = true;
+
+		o = s.taboption('advanced', form.Value, 'mtu', _('TUN MTU'));
+		o.modalonly = true;
+
+		o = s.taboption('advanced', form.Value, 'authgroup', _('认证组'));
+		o.modalonly = true;
+
 		o = s.taboption('advanced', form.ListValue, 'token_mode', _('OTP 令牌'));
+		o.modalonly = true;
 		o.value('', _('无'));
 		o.value('totp', 'TOTP');
 		o.value('hotp', 'HOTP');
+
 		o = s.taboption('advanced', form.Value, 'token_secret', _('OTP 密钥'));
+		o.modalonly = true;
 		o.password = true;
 		o.depends('token_mode', 'totp');
 		o.depends('token_mode', 'hotp');
+
 		o = s.taboption('advanced', form.Value, 'serverhash', _('服务器证书指纹'), _('--servercert='));
-		s.taboption('advanced', form.Value, 'proxy', _('代理服务器'));
-		s.taboption('advanced', form.Value, 'reconnect_timeout', _('重连超时（秒）'));
+		o.modalonly = true;
+
+		o = s.taboption('advanced', form.Value, 'proxy', _('代理服务器'));
+		o.modalonly = true;
+
+		o = s.taboption('advanced', form.Value, 'reconnect_timeout', _('重连超时（秒）'));
+		o.modalonly = true;
 
 		var root = E('div', {}, [
 			E('div', { 'class': 'cbi-map' }, [
 				E('h3', {}, _('连接状态')),
 				connWrap
 			]),
-			switchCard,
 			E('div', { 'id': 'oc-map-holder' }),
 			logCard
 		]);
@@ -799,10 +621,5 @@ return view.extend({
 				return root;
 			});
 		});
-	},
-
-	remove: function() {
-		if (this.switchOutside)
-			document.removeEventListener('click', this.switchOutside);
 	}
 });

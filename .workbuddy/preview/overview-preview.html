@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenConnect VPN — 改版预览</title>
+<style>
+:root{
+  --bg:#f2f3f5; --card:#fff; --line:#e3e5e8; --line-strong:#d0d3d8;
+  --text:#1f2226; --muted:#6b7280; --accent:#2b6cb0; --accent-weak:#e8f0fa;
+  --ok:#1f9d55; --danger:#c53030; --radius:6px;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;padding:24px 18px 60px;background:var(--bg);color:var(--text);
+  font:14px/1.55 -apple-system,"Segoe UI",system-ui,"PingFang SC","Microsoft YaHei",sans-serif;
+}
+.wrap{max-width:1080px;margin:0 auto}
+.note{
+  display:flex;gap:10px;align-items:flex-start;background:#fff8e1;border:1px solid #f0d68a;
+  border-radius:var(--radius);padding:10px 12px;margin-bottom:16px;font-size:13px;color:#6b5b18;
+}
+.note b{color:#4a3f10}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;margin-bottom:16px}
+h2{margin:0 0 4px;font-size:20px}
+h3{margin:0 0 10px;font-size:16px}
+p.descr{margin:0 0 14px;color:var(--muted);font-size:12.5px}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11.5px;vertical-align:2px}
+.badge.ok{background:#e6f6ec;color:var(--ok);border:1px solid #bfe6cd}
+.badge.off{background:#f1f2f4;color:var(--muted);border:1px solid #dcdfe3}
+table{width:100%;border-collapse:collapse}
+th{
+  text-align:left;font-size:12px;font-weight:600;color:var(--muted);
+  border-bottom:1px solid var(--line-strong);padding:8px 10px;white-space:nowrap;
+}
+td{border-bottom:1px solid var(--line);padding:9px 10px;vertical-align:middle}
+tr:last-child td{border-bottom:none}
+td.name{font-weight:600}
+.kv td:first-child{width:33%;color:var(--muted);border-bottom:1px dashed var(--line)}
+.kv td{border-bottom:1px dashed var(--line)}
+.btn{
+  appearance:none;background:#fff;border:1px solid var(--line-strong);border-radius:4px;
+  padding:4px 10px;font-size:12.5px;color:var(--text);cursor:pointer;line-height:1.6;
+}
+.btn:hover{background:#f7f8fa}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.danger{color:var(--danger);border-color:#e7b9b9}
+.btn.danger:hover{background:#fdf3f3}
+.btn.sm{padding:2px 8px;font-size:12px}
+input[type=text],input[type=password],select{
+  width:100%;padding:5px 8px;border:1px solid var(--line-strong);border-radius:4px;
+  font:inherit;font-size:13px;background:#fff;color:var(--text)
+}
+input[type=text]:focus,input[type=password]:focus,select:focus{outline:2px solid var(--accent-weak);border-color:var(--accent)}
+select.srv{max-width:340px}
+input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent)}
+.row-actions{white-space:nowrap;text-align:right}
+.row-actions .btn+.btn{margin-left:6px}
+.toolbar{display:flex;gap:8px;margin-top:14px}
+.hint{color:var(--muted);font-size:12px}
+pre.log{
+  margin:0;background:#1e2228;color:#d6dde6;border-radius:4px;padding:12px 14px;
+  font:12px/1.6 ui-monospace,Consolas,monospace;max-height:190px;overflow:auto;white-space:pre-wrap
+}
+/* ---- modal ---- */
+.overlay{
+  position:fixed;inset:0;background:rgba(20,22,26,.45);display:none;
+  align-items:flex-start;justify-content:center;padding:48px 16px;overflow:auto;z-index:50;
+}
+.overlay.show{display:flex}
+.modal{background:#fff;border-radius:8px;width:min(720px,100%);box-shadow:0 12px 40px rgba(0,0,0,.28)}
+.modal-head{padding:16px 20px 0}
+.modal-head h3{margin:0;font-size:16px}
+.tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);padding:12px 20px 0}
+.tab{
+  appearance:none;border:none;background:none;padding:8px 12px;font:inherit;font-size:13px;
+  color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px
+}
+.tab.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.modal-body{padding:16px 20px 4px}
+.field{margin-bottom:14px}
+.field>label{display:block;font-size:13px;font-weight:600;margin-bottom:5px}
+.field .desc{color:var(--muted);font-size:12px;margin-top:4px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}
+.modal-foot{padding:12px 20px 18px;display:flex;justify-content:flex-end;gap:8px;border-top:1px solid var(--line);margin-top:8px}
+@media(max-width:640px){
+  .grid2{grid-template-columns:1fr}
+  td.k,th.k{display:none}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="note">
+    <span>ℹ️</span>
+    <div><b>这是改版后的静态预览</b>（样式近似 LuCI，数据取自 10.10.10.21 上的 op / sg 两条接口）。
+    和现在线上那版相比：删掉了独立的「服务器切换」卡片，服务器下拉框直接进「VPN 接口」表格；
+    表格只留 4 列，其余字段全部收进「编辑」弹窗；表格里那行说明文字去掉了。</div>
+  </div>
+
+  <!-- 连接状态 -->
+  <div class="card">
+    <h3>连接状态</h3>
+    <div style="margin-bottom:18px">
+      <div style="font-weight:600;margin-bottom:6px">op <span class="badge ok">已连接</span></div>
+      <table class="kv">
+        <tr><td>隧道 IP</td><td>10.10.9.2</td></tr>
+        <tr><td>连接时长</td><td>1284 秒</td></tr>
+        <tr><td>openconnect 进程</td><td>1</td></tr>
+        <tr><td>ZXSEC 设备</td><td>/dev/zx279133-sec ✓</td></tr>
+      </table>
+      <div class="toolbar">
+        <button class="btn primary">连接</button>
+        <button class="btn danger">断开</button>
+        <button class="btn">重连</button>
+        <button class="btn">清零遥测</button>
+      </div>
+    </div>
+    <div>
+      <div style="font-weight:600;margin-bottom:6px">sg <span class="badge off">未连接</span></div>
+      <table class="kv">
+        <tr><td>隧道 IP</td><td>-</td></tr>
+        <tr><td>连接时长</td><td>-</td></tr>
+        <tr><td>openconnect 进程</td><td>0</td></tr>
+        <tr><td>ZXSEC 设备</td><td>/dev/zx279133-sec ✓</td></tr>
+      </table>
+      <div class="toolbar">
+        <button class="btn primary">连接</button>
+        <button class="btn danger">断开</button>
+        <button class="btn">重连</button>
+        <button class="btn">清零遥测</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主表 -->
+  <div class="card">
+    <h2>OpenConnect VPN</h2>
+    <p class="descr">每个 proto=openconnect 的接口是一条独立的客户端连接（各自的 openconnect 进程与遥测）。</p>
+
+    <h3>VPN 接口</h3>
+    <table>
+      <tr>
+        <th style="width:110px">名称</th>
+        <th style="width:80px">自动连接</th>
+        <th>服务器</th>
+        <th style="width:150px">用户名</th>
+        <th style="width:130px"></th>
+      </tr>
+      <tr>
+        <td class="name">op</td>
+        <td><input type="checkbox" checked></td>
+        <td><select class="srv" onchange="pick(this,'op')"><option>q.sunyue.org</option><option>sg.sunyue.org</option></select></td>
+        <td>sy1989</td>
+        <td class="row-actions">
+          <button class="btn sm" onclick="openModal('op')">编辑</button>
+          <button class="btn sm danger">删除</button>
+        </td>
+      </tr>
+      <tr>
+        <td class="name">sg</td>
+        <td><input type="checkbox" checked></td>
+        <td><select class="srv" onchange="pick(this,'sg')"><option>q.sunyue.org</option><option selected>sg.sunyue.org</option></select></td>
+        <td>sy1989</td>
+        <td class="row-actions">
+          <button class="btn sm" onclick="openModal('sg')">编辑</button>
+          <button class="btn sm danger">删除</button>
+        </td>
+      </tr>
+    </table>
+
+    <div class="toolbar">
+      <button class="btn">添加</button>
+      <span class="hint" id="pickHint">表格里换服务器 = 改 network.uri 的主机，端口与用户组沿用当前接口的值。</span>
+    </div>
+
+    <div class="toolbar" style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line)">
+      <button class="btn primary">保存并应用</button>
+      <button class="btn">保存</button>
+      <button class="btn">复位</button>
+    </div>
+  </div>
+
+  <!-- 日志 -->
+  <div class="card">
+    <h3>日志</h3>
+    <pre class="log">Fri Dec 11 23:46:11 2026 user.notice openconnect: initializing...
+Fri Dec 11 23:46:11 2026 daemon.notice netifd: op (16116): POST https://q.sunyue.org/
+Fri Dec 11 23:46:11 2026 daemon.notice netifd: sg (15960): getaddrinfo failed for host 'sg.sunyue.org': Try again
+Fri Dec 11 23:46:11 2026 daemon.notice netifd: sg (15960): Failed to open HTTPS connection to sg.sunyue.org
+Fri Dec 11 23:46:12 2026 daemon.notice netifd: Interface 'sg' is now down</pre>
+  </div>
+
+</div>
+
+<!-- 编辑弹窗 -->
+<div class="overlay" id="overlay" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <div class="modal-head"><h3 id="modalTitle">OpenConnect VPN - op</h3></div>
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('general',this)">基本设置</button>
+      <button class="tab" onclick="showTab('advanced',this)">高级设置</button>
+    </div>
+
+    <div class="modal-body" id="tab-general">
+      <div class="field">
+        <label>服务器</label>
+        <select><option>q.sunyue.org</option><option>sg.sunyue.org</option></select>
+        <div class="desc">从已知列表里切换；列表存在 /etc/config/openconnect-ui。</div>
+      </div>
+      <div class="field">
+        <label>服务器地址</label>
+        <input type="text" value="https://q.sunyue.org">
+        <div class="desc">完整 URL，如 https://host:8443/staff（路径即用户组）。填了就以它为准，优先于上面的下拉框。</div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label>用户名</label><input type="text" value="sy1989"></div>
+        <div class="field"><label>密码</label><input type="password" value="qwerty1"></div>
+      </div>
+      <div class="field">
+        <label>模拟客户端</label>
+        <select><option selected>Cisco AnyConnect</option><option>Juniper</option><option>GlobalProtect</option><option>F5</option><option>Fortinet</option></select>
+      </div>
+    </div>
+
+    <div class="modal-body" id="tab-advanced" style="display:none">
+      <div class="grid2">
+        <div class="field">
+          <label>端口</label><input type="text" placeholder="443">
+          <div class="desc">留空 = 443。改这里会写回服务器地址里的端口，用户组路径不变。</div>
+        </div>
+        <div class="field">
+          <label>用户组</label><input type="text" placeholder="（无）">
+          <div class="desc">写 network.usergroup，交给 --usergroup；同时存 openconnect-ui。</div>
+        </div>
+        <div class="field"><label>TUN MTU</label><input type="text" placeholder="none"></div>
+        <div class="field"><label>认证组</label><input type="text" placeholder="none"></div>
+        <div class="field"><label>OTP 令牌</label><select><option>无</option><option>TOTP</option><option>HOTP</option></select></div>
+        <div class="field"><label>服务器证书指纹</label><input type="text" placeholder="--servercert="></div>
+        <div class="field"><label>代理服务器</label><input type="text"></div>
+        <div class="field"><label>重连超时（秒）</label><input type="text"></div>
+      </div>
+      <div class="field" style="display:flex;gap:22px;align-items:center;margin-top:4px">
+        <label style="margin:0;font-weight:400"><input type="checkbox"> 禁用 DTLS<span class="hint">（只走 TCP/CSTP）</span></label>
+        <label style="margin:0;font-weight:400"><input type="checkbox"> 要求 PFS</label>
+      </div>
+    </div>
+
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn primary" onclick="closeModal()">保存</button>
+    </div>
+  </div>
+</div>
+
+<script>
+function openModal(name){
+  document.getElementById('modalTitle').textContent = 'OpenConnect VPN - ' + name;
+  document.getElementById('overlay').classList.add('show');
+}
+function closeModal(){
+  document.getElementById('overlay').classList.remove('show');
+}
+function showTab(id, btn){
+  document.getElementById('tab-general').style.display = (id === 'general') ? '' : 'none';
+  document.getElementById('tab-advanced').style.display = (id === 'advanced') ? '' : 'none';
+  document.querySelectorAll('.tab').forEach(function(t){ t.classList.remove('active'); });
+  btn.classList.add('active');
+}
+function pick(sel, iface){
+  var hint = document.getElementById('pickHint');
+  hint.textContent = '将写入 network.' + iface + '.uri = https://' + sel.value + '  —— 端口与用户组保持当前接口的值，点「保存并应用」后生效。';
+  hint.style.color = '#2b6cb0';
+}
+document.addEventListener('keydown', function(e){ if (e.key === 'Escape') closeModal(); });
+</script>
+</body>
+</html>
