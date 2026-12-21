@@ -234,6 +234,7 @@ probe() {
 	local pon_dev factory_mac cur_vlan cur_mac cur_domain cur_url cur_user
 	local periodic iptv_vlan dp v seen="" vlans="" lease_file
 	local ip gw dns dev opt43 opt43_text acs_opt43 suggest_vlan suggest_acs
+	local capture_file acs_downlink="" line
 
 	pon_dev="$(resolve_wan_dev)"
 	factory_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
@@ -288,6 +289,18 @@ probe() {
 		suggest_acs="$(printf '%s' "$cur_url" | sed -e 's#^[a-zA-Z]*://##' -e 's#^[^@]*@##' -e 's#[:/].*##')"
 	fi
 
+	# ACS-downlinked commands captured by /usr/sbin/easycwmp wrapper (display only).
+	capture_file="/var/run/zte-tr069/acs_commands.jsonl"
+	if [ -f "$capture_file" ]; then
+		while IFS= read -r line; do
+			[ -z "$line" ] && continue
+			case "$line" in \{*\}) ;; *) continue ;; esac
+			acs_downlink="${acs_downlink:+${acs_downlink},}${line}"
+		done <<EOF
+$(tail -n 40 "$capture_file" 2>/dev/null)
+EOF
+	fi
+
 	printf '{\n'
 	printf '  "ok": true,\n'
 	printf '  "pon_dev": "%s",\n' "$(json_escape "$pon_dev")"
@@ -304,6 +317,7 @@ probe() {
 		"$(json_escape "$ip")" "$(json_escape "$gw")" "$(json_escape "$dns")" \
 		"$(json_escape "$dev")" "$(json_escape "$opt43")" "$(json_escape "$opt43_text")" \
 		"$(json_escape "$acs_opt43")"
+	printf '  "acs_downlink": [%s],\n' "$acs_downlink"
 	printf '  "suggest": {"vlan_id": "%s", "macaddr": "%s", "acs_domain": "%s", "acs_url_from_dhcp": "%s"}\n' \
 		"$(json_escape "$suggest_vlan")" "$(json_escape "$cur_mac")" \
 		"$(json_escape "$suggest_acs")" "$(json_escape "$acs_opt43")"

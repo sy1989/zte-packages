@@ -1,0 +1,28 @@
+#!/bin/sh
+# ZWRT TR069 isolation wrapper.
+#
+# easycwmpd (UID 3000) talks to /usr/sbin/easycwmp over a persistent JSON-line
+# pipe. This wrapper records every ACS-downlinked command to a local capture
+# file for inspection, then forwards it verbatim to the stock handler.
+#
+# Because easycwmpd runs unprivileged, the stock handler cannot write UCI
+# configuration: ACS SetParameterValues never auto-applies to the device.
+# Captured parameters are display-only; review them in LuCI and apply manually
+# if desired. No setuid helper is used.
+
+REAL="/usr/sbin/easycwmp-real"
+LOG_DIR="/var/run/zte-tr069"
+LOG="$LOG_DIR/acs_commands.jsonl"
+
+if [ "$1" = "--json-input" ]; then
+	mkdir -p "$LOG_DIR" 2>/dev/null || true
+	if [ -w "$LOG_DIR" ] || [ -w "$LOG" ]; then
+		# Bound the capture file on long-running devices (128 KiB).
+		if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 131072 ]; then
+			: > "$LOG" 2>/dev/null || true
+		fi
+		tee -a "$LOG" | exec "$REAL" "$@"
+	fi
+fi
+
+exec "$REAL" "$@"

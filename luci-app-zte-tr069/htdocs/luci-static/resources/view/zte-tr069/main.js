@@ -109,6 +109,20 @@ return view.extend({
 			(lease.opt43_text || _('未下发'))));
 		rows.push(kv(_('当前 ACS'), p.current_acs_url || p.current_acs_domain || _('未配置')));
 
+		// ACS downlink commands captured by the easycwmp wrapper. Only displayed:
+		// easycwmpd runs as UID 3000 and cannot write UCI, so nothing is auto-applied.
+		var downlink = Array.isArray(p.acs_downlink) ? p.acs_downlink.filter(function(c) {
+			return c && /^(set|add|delete|download|upload|factory_reset|reboot)$/.test(c.command || '');
+		}).slice(-20).reverse() : [];
+		var dlRows = downlink.map(function(c) {
+			var detail = c.parameter ?
+				(c.parameter + (c.argument ? ' = ' + c.argument : '')) : (c.argument || '-');
+			return E('tr', {}, [
+				E('td', { 'style': 'padding:3px 12px 3px 0;white-space:nowrap;color:var(--text-color-secondary);' }, c.command),
+				E('td', { 'style': 'padding:3px 0;word-break:break-all;' }, detail)
+			]);
+		});
+
 		var vlanBtns = vlans.map(function(v) {
 			return btn(_('选用 VLAN %s').format(v), false, function() {
 				uci.set('tr069', 'main', 'vlan_id', String(v));
@@ -168,6 +182,13 @@ return view.extend({
 				E('div', { 'style': 'color:var(--text-color-secondary);margin-bottom:8px;' },
 					_('从 ZWRT 的 PON 接口、OLT 数据面及 TR069 DHCP 租约中读取可用参数；不会修改系统，点按钮后才套用。')),
 				E('table', { 'style': 'width:100%;border-collapse:collapse;margin-bottom:8px;' }, rows),
+				E('div', { 'style': 'margin:8px 0 6px;color:var(--text-color-secondary);' },
+					_('ACS 下发记录（仅保存展示，不自动生效；显示最近 20 条）')),
+				E('table', { 'style': 'width:100%;border-collapse:collapse;margin-bottom:8px;' },
+					dlRows.length ? dlRows : [E('tr', {}, [
+						E('td', { 'style': 'padding:3px 0;color:var(--text-color-secondary);' },
+							_('暂无 ACS 下发参数'))
+					])]),
 				E('div', {}, [
 					btn(_('刷新探测'), false, function() {
 						callProbe().then(function(np) {

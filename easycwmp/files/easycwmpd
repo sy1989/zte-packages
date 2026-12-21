@@ -54,6 +54,13 @@ prepare_isolation() {
 	[ -d /etc/easycwmp ] && chown -R "$CWMP_USER" /etc/easycwmp 2>/dev/null || true
 	[ -d /var/easycwmp ] && chown -R "$CWMP_USER" /var/easycwmp 2>/dev/null || true
 
+	# ACS downlink capture log (read-only inspection, never auto-applied)
+	mkdir -p /var/run/zte-tr069 2>/dev/null || true
+	chown "$CWMP_USER" /var/run/zte-tr069 2>/dev/null || true
+	chmod 755 /var/run/zte-tr069 2>/dev/null || true
+	[ -f /var/run/zte-tr069/acs_commands.jsonl ] && \
+		chown "$CWMP_USER" /var/run/zte-tr069/acs_commands.jsonl 2>/dev/null || true
+
 	return 0
 }
 

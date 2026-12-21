@@ -109,7 +109,8 @@ else
 	$(CP) $(PKG_BUILD_DIR)/ext/openwrt/scripts/functions/tr098/* $(1)/usr/share/easycwmp/functions/
 endif
 	$(INSTALL_DIR) $(1)/usr/sbin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ext/openwrt/scripts/easycwmp.sh $(1)/usr/sbin/easycwmp
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ext/openwrt/scripts/easycwmp.sh $(1)/usr/sbin/easycwmp-real
+	$(INSTALL_BIN) ./files/easycwmp-wrapper $(1)/usr/sbin/easycwmp
 	chmod +x $(1)/usr/share/easycwmp/functions/*
 else
 	$(INSTALL_DIR) $(1)/usr/share/easycwmp/functions/
