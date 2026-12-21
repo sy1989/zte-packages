@@ -83,6 +83,7 @@ disable() {
 	uci -q delete network."$IFACE" 2>/dev/null || true
 	uci -q delete network."$DEVSEC" 2>/dev/null || true
 	uci -q delete firewall.tr069_wan 2>/dev/null || true
+	uci -q delete firewall.tr069_connreq 2>/dev/null || true
 	uci -q delete firewall.tr069_igmp 2>/dev/null || true
 	uci commit network 2>/dev/null || true
 	uci commit firewall 2>/dev/null || true
@@ -97,7 +98,7 @@ disable() {
 }
 
 apply() {
-	local enabled vlan vid prio mac tbl metric wan_dev subif fw uid
+	local enabled vlan vid prio mac tbl metric wan_dev subif fw uid cwmp_port
 	enabled="$(uci_get tr069.main.enabled 0)"
 	[ "$enabled" = "1" ] || { log "TR069 disabled in config"; disable; return 0; }
 
@@ -139,16 +140,34 @@ apply() {
 	uci set network."$IFACE".metric="$metric"
 
 	# --- firewall zone (isolated, no LAN forwarding) ---
+	# input=DROP: silently discard unsolicited inbound packets (no RST/ICMP
+	# reply can leak out via the main WAN). One narrow exception below allows
+	# the ACS Connection Request on the easycwmp listening port only.
 	if [ "$fw" = "1" ]; then
 		uci -q delete firewall.tr069_wan 2>/dev/null || true
 		uci set firewall.tr069_wan='zone'
 		uci set firewall.tr069_wan.name='tr069_wan'
-		uci set firewall.tr069_wan.input='REJECT'
+		uci set firewall.tr069_wan.input='DROP'
 		uci set firewall.tr069_wan.output='ACCEPT'
 		uci set firewall.tr069_wan.forward='REJECT'
 		uci set firewall.tr069_wan.masq='1'
 		uci set firewall.tr069_wan.mtu_fix='1'
 		uci add_list firewall.tr069_wan.network="$IFACE"
+
+		# Connection Request: ACS -> device TCP <easycwmp local port>.
+		# easycwmpd is patched to listen ONLY on the DHCP address of $subif,
+		# so this rule is both necessary and sufficient for inbound ACS triggers.
+		cwmp_port="$(uci_get easycwmp.@local[0].port 7547)"
+		case "$cwmp_port" in ''|*[!0-9]*) cwmp_port=7547 ;; esac
+		uci -q delete firewall.tr069_connreq 2>/dev/null || true
+		uci set firewall.tr069_connreq='rule'
+		uci set firewall.tr069_connreq.name='Allow-TR069-ConnectionRequest'
+		uci set firewall.tr069_connreq.src='tr069_wan'
+		uci set firewall.tr069_connreq.proto='tcp'
+		uci set firewall.tr069_connreq.dest_port="$cwmp_port"
+		uci set firewall.tr069_connreq.target='ACCEPT'
+	else
+		uci -q delete firewall.tr069_connreq 2>/dev/null || true
 	fi
 
 	# point easycwmpd at the VLAN sub-interface (its netlink monitor matches

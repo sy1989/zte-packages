@@ -64,7 +64,11 @@ easycwmp/
 │                         #   + preinst 建 UID 3000 专用用户；files/ 存在时覆盖 init 脚本
 ├── Config.in             # 数据模型默认 TR-098（可切 TR-181）
 ├── files/easycwmpd       # 覆盖官方 init：procd_set_param user easycwmp（进程级隔离的关键）
-└── patches/              # 修 automake 重复 AM_INIT_AUTOMAKE、GCC14 -fcommon
+├── patches/
+│   ├── 100-fix-automake-duplicate-init.patch   # 修 automake 重复 AM_INIT_AUTOMAKE
+│   └── 200-isolation-bind-local-ip.patch       # 允许非 root(UID 3000) 运行；Connection Request
+│                                               #   监听只绑定 netlink 动态获取的 DHCP IP，
+│                                               #   IP 变化时自动重绑（不再监听 0.0.0.0）
 ```
 
 > 官方 Makefile 里的 `http://easycwmp.org/download/` 已失效（返回官网 HTML），
@@ -94,8 +98,9 @@ luci-app-zte-tr069/
 
 **隔离原理**（三层，全都不依赖 netfilter/防火墙规则匹配进程）：
 1. **进程级**：easycwmpd 以 UID 3000 运行，`ip rule add uidrange 3000-3000 lookup 109` 把它发出的**每一个包**拽进独立路由表；该表默认路由指向 TR069 网关，并有 `unreachable default` 防泄漏兜底。主 WAN 物理上碰不到。内核只需 `CONFIG_FIB_RULES=y`（已验证），不需要 `iptables owner match` / `nft meta skuid`（这套内核没编译）。
-2. **网络级**：TR069 接口 `defaultroute=0` + `peerdns=0` + `ip4table=109`，DHCP 拿到的 IP/DNS 不进主路由表、不进系统 resolv.conf；独立防火墙 zone `input/forward=REJECT` 只放行设备主动出向。
-3. **DNS**：hook 用 `nslookup` 直接查 TR069 下发的 DNS，把 ACS 域名解析成 IP 写回 ACS URL，easycwmpd 零 DNS 查询——**dnsmasq 和系统 DNS 完全不动**。
+2. **网络级**：TR069 接口 `defaultroute=0` + `peerdns=0` + `ip4table=109`，DHCP 拿到的 IP/DNS 不进主路由表、不进系统 resolv.conf；独立防火墙 zone `input=DROP` / `forward=REJECT`，仅以一条窄规则放行 `tr069_wan` → 本机 `<easycwmp.@local[0].port>/tcp`（ACS 的 Connection Request，用于主动触发 Inform）。`DROP` 避免对未知入站回 RST/ICMP 时从主 WAN 泄漏；放行连接后 easycwmpd 的 200 OK / Inform 由 UID 3000 发出，自动走 109 表回 VLAN。
+3. **监听级**：`200-isolation-bind-local-ip.patch` 去掉源码的 `getuid() != 0` 硬性退出，并把 `http_server_init()` 从 `0.0.0.0` 改为只绑定 netlink 从 `easycwmp.@local[0].interface` 动态获取的 DHCP IP；DHCP 换 IP 时自动 close + rebind。LAN/普通 WAN 的 IP 上不存在这个监听端口。
+4. **DNS**：hook 用 `nslookup` 直接查 TR069 下发的 DNS，把 ACS 域名解析成 IP 写回 ACS URL，easycwmpd 零 DNS 查询——**dnsmasq 和系统 DNS 完全不动**。
 
 > 注意：进程级隔离依赖 easycwmpd 以非 root 的 UID 3000 运行。init 脚本会 `touch/chown` PID 文件、授权备份目录；若系统没有该用户（`preinst` 创建失败），会退回 root 运行（隔离降级，但功能不受影响）。
 

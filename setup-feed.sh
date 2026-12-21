@@ -127,6 +127,10 @@ check "easycwmp 进程隔离用户" \
 	"grep -q 'adduser -S -u 3000' package/feeds/zte/easycwmp/Makefile"
 check "luci-app-zte-tr069 进程隔离脚本" \
 	"grep -q 'uidrange' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q 'uidrange' package/feeds/zte/luci-app-zte-tr069/root/etc/udhcpc.user.d/50-zte-tr069"
+check "easycwmp 动态 IP 绑定补丁" \
+	"[ -f package/feeds/zte/easycwmp/patches/200-isolation-bind-local-ip.patch ]"
+check "TR069 Connection Request 精准放行" \
+	"grep -q \"input='DROP'\" package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q 'Allow-TR069-ConnectionRequest' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl"
 
 # 关键补丁都在
 check "openssl keyhook 补丁" \

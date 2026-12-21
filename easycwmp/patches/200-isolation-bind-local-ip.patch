@@ -1,0 +1,119 @@
+--- a/src/easycwmp.c
++++ b/src/easycwmp.c
+@@ -145,6 +145,8 @@
+ 
+ 		if (config->local) FREE(config->local->ip);
+ 		config->local->ip = strdup(if_addr);
++		/* rebind Connection Request listener to the new DHCP address */
++		http_server_init();
+ 		break;
+ 	}
+ 
+@@ -284,11 +286,6 @@
+ 	setlocale(LC_CTYPE, "");
+ 	umask(0037);
+ 
+-	if (getuid() != 0) {
+-		log_message(NAME, L_DEBUG, "run %s as root\n", NAME);
+-		exit(EXIT_FAILURE);
+-	}
+-
+ 	/* run early cwmp initialization */
+ 	cwmp = calloc(1, sizeof(struct cwmp_internal));
+ 	if (!cwmp) return -1;
+--- a/src/http.c
++++ b/src/http.c
+@@ -11,12 +11,14 @@
+  */
+ 
+ #include <stdlib.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
+ #include <errno.h>
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
++#include <arpa/inet.h>
+ 
+ #include <libubox/uloop.h>
+ #include <libubox/usock.h>
+@@ -32,6 +34,23 @@
+ 
+ static struct http_client http_c;
+ static struct http_server http_s;
++static bool http_server_active = false;
++static char http_server_bound_ip[INET_ADDRSTRLEN] = {0};
++
++static void
++http_server_close(void)
++{
++	if (!http_server_active)
++		return;
++	uloop_fd_delete(&http_s.http_event);
++	close(http_s.http_event.fd);
++	http_s.http_event.fd = -1;
++	http_server_active = false;
++	memset(http_server_bound_ip, 0, sizeof(http_server_bound_ip));
++}
++
++static void
++http_server_start(void);
+ CURL *curl;
+ char *http_redirect_url = NULL;
+ 
+@@ -198,27 +217,47 @@
+ 	return 0;
+ }
+ 
+-void
+-http_server_init(void)
++static void
++http_server_start(void)
+ {
+ 	http_digest_init_nonce_priv_key();
+ 
+ 	http_s.http_event.cb = http_new_client;
+ 
+-	http_s.http_event.fd = usock(USOCK_TCP | USOCK_SERVER | USOCK_NOCLOEXEC | USOCK_NONBLOCK, "0.0.0.0", config->local->port);
++	http_s.http_event.fd = usock(USOCK_TCP | USOCK_SERVER | USOCK_NOCLOEXEC | USOCK_NONBLOCK,
++		config->local->ip, config->local->port);
++	if (http_s.http_event.fd < 0) {
++		log_message(NAME, L_NOTICE, "http server bind %s:%s failed\n",
++			config->local->ip, config->local->port);
++		return;
++	}
++	snprintf(http_server_bound_ip, sizeof(http_server_bound_ip), "%s", config->local->ip);
++	http_server_active = true;
+ 	uloop_fd_add(&http_s.http_event, ULOOP_READ | ULOOP_EDGE_TRIGGER);
+ 
+ 	log_message(NAME, L_DEBUG, "+++ HTTP SERVER CONFIGURATION +++\n");
+-	if (config->local->ip)
+-		log_message(NAME, L_DEBUG, "ip: '%s'\n", config->local->ip);
+-	else
+-		log_message(NAME, L_DEBUG, "NOT BOUND TO IP\n");
++	log_message(NAME, L_DEBUG, "ip: '%s'\n", config->local->ip);
+ 	log_message(NAME, L_DEBUG, "port: '%s'\n", config->local->port);
+ 	log_message(NAME, L_DEBUG, "--- HTTP SERVER CONFIGURATION ---\n");
+ 
+ 	log_message(NAME, L_NOTICE, "http server initialized\n");
+ }
+ 
++void
++http_server_init(void)
++{
++	/* ZWRT isolation: bind ONLY to the DHCP address of local->interface
++	 * (resolved by netlink), never 0.0.0.0. Idempotent: rebinds on IP change. */
++	if (!config || !config->local || !config->local->ip || !*config->local->ip) {
++		http_server_close();
++		return;
++	}
++	if (http_server_active && !strcmp(http_server_bound_ip, config->local->ip))
++		return;
++	http_server_close();
++	http_server_start();
++}
++
+ static void
+ http_new_client(struct uloop_fd *ufd, unsigned events)
+ {
