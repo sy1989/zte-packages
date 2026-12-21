@@ -1,0 +1,27 @@
+# TR069 dedicated management channel configuration
+# Compatible with ZWRT (ZTE OpenWrt) isolated secondary WAN pattern (cf. zte_iptv).
+# This file only takes effect after "apply" (LuCI page or /usr/sbin/zte-tr069-ctl apply).
+
+config tr069 'main'
+	option enabled '0'
+	# physical upstream device; 'auto' detects PON netdev / network.wan device
+	option wan_dev 'auto'
+	# TR069 management VLAN (China Telecom commonly 46; province-dependent)
+	option vlan_id '46'
+	# 802.1Q PCP priority, empty = default
+	option vlan_prio ''
+	# isolated routing table id (must differ from zte_iptv's 108)
+	option ip4table '109'
+	# optional MAC override for the VLAN interface
+	option macaddr ''
+	# ACS hostname (original domain). The udhcpc hook resolves it via the
+	# TR069 DNS and pins the resulting IP into easycwmp's ACS URL, so the
+	# daemon itself makes zero DNS queries. Leave empty to auto-detect once.
+	option acs_domain ''
+	# process-level isolation: UID that easycwmpd runs as. ip rule uidrange
+	# pins ALL packets from this UID to the private table. Must match the UID
+	# created by the easycwmp package (3000).
+	option cwmp_uid '3000'
+	option metric '109'
+	# 1 = create a dedicated firewall zone (input REJECT, output ACCEPT, masq)
+	option firewall '1'

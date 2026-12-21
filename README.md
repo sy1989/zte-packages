@@ -8,9 +8,10 @@ ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按
 | `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
 | `gnutls/` | `libgnutls` | GnuTLS 3.8.10，带 `_gnutls_set_keys()`（TLS1.2/DTLS1.2）与 `_tls13_set_keys()`（TLS1.3）两个密钥钩子和记录序号导出补丁；openconnect 的 GnuTLS 后端靠它把 DTLS/CSTP 记录交给 ZXSEC。 |
 | `luci-app-openconnect/` | `luci-app-openconnect` | LuCI 状态页：连接状态、ZXSEC 遥测、日志，以及每接口多服务器切换；安装后不自动创建接口，用法见该目录 `README.md`。 |
-| `easycwmp/` | `easycwmp` | TR-069 (CWMP) 客户端 1.8.6，默认 TR-098 数据模型；源码随包提供（`src/`），不依赖外部下载。 |
+| `easycwmp/` | `easycwmp` | TR-069 (CWMP) 客户端 1.8.6，默认 TR-098 数据模型；源码从官方 tarball 下载。init 脚本经 `files/` 覆盖，让 easycwmpd 以专用 UID 3000 运行，供进程级网络隔离。 |
 | `luci-app-easycwmp/` | `luci-app-easycwmp` | LuCI 页面「服务 → EasyCwmp (TR-069)」：ACS 地址/账号、周期上报、设备信息、服务状态与启停；依赖 `easycwmp`。 |
 | `libmicroxml/` | `libmicroxml` | easycwmp 依赖的小型 XML 库（pivasoftware/microxml，锁 2015-03-18 commit）。官方 `libmicroxml.tar.gz` feed 已下线，本包从 GitHub 定点拉取补上。 |
+| `luci-app-zte-tr069/` | `luci-app-zte-tr069` | TR069 专用管理通道（进程级隔离）：建 VLAN 子接口 + 独立路由表，`ip rule uidrange` 把 easycwmpd 的全部流量锁进 VLAN；ACS 域名用 TR069 DNS 解析成 IP 后写回，零 DNS 查询、不碰 dnsmasq。LuCI「网络 → TR069 管理通道」。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 
@@ -54,13 +55,16 @@ gnutls/
     └── 110-zxsec-tls13-keyhook.patch  # 本项目新增：导出 TLS1.3 application key + 12B IV
 ```
 
-六个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
+七个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
 
-`easycwmp/` 结构（基于官方 `easycwmp-openwrt-1.8.6-1.tar.gz`，两处改动）：
+`easycwmp/` 结构（基于官方 `easycwmp-openwrt-1.8.6-1.tar.gz`）：
 ```
 easycwmp/
 ├── Makefile              # PKG_SOURCE_URL 指向仍可用的 easycwmp-1.8.6.tar.gz + MD5；默认 TR-098
-└── Config.in             # 数据模型默认 TR-098（可切 TR-181）
+│                         #   + preinst 建 UID 3000 专用用户；files/ 存在时覆盖 init 脚本
+├── Config.in             # 数据模型默认 TR-098（可切 TR-181）
+├── files/easycwmpd       # 覆盖官方 init：procd_set_param user easycwmp（进程级隔离的关键）
+└── patches/              # 修 automake 重复 AM_INIT_AUTOMAKE、GCC14 -fcommon
 ```
 
 > 官方 Makefile 里的 `http://easycwmp.org/download/` 已失效（返回官网 HTML），
@@ -75,6 +79,25 @@ luci-app-easycwmp/
 ├── root/usr/share/rpcd/acl.d/luci-app-easycwmp.json
 └── htdocs/luci-static/resources/view/easycwmp/overview.js
 ```
+
+`luci-app-zte-tr069/` 结构（进程级隔离的 TR069 专用管理通道）：
+```
+luci-app-zte-tr069/
+├── Makefile
+├── root/etc/config/tr069                          # VLAN ID / 路由表 / UID / ACS 域名
+├── root/etc/init.d/zte-tr069                      # 开机 apply
+├── root/etc/udhcpc.user.d/50-zte-tr069            # DHCP hook：uidrange 规则 + 独立表默认路由 + ACS 域名解析成 IP
+├── root/etc/hotplug.d/iface/96-zte-tr069          # iface up/down 兜底（guard 路由 + rp_filter）
+├── root/usr/sbin/zte-tr069-ctl                    # 建 VLAN 子接口 + DHCP 接口 + 防火墙 + uidrange
+└── htdocs/luci-static/resources/view/zte-tr069/main.js
+```
+
+**隔离原理**（三层，全都不依赖 netfilter/防火墙规则匹配进程）：
+1. **进程级**：easycwmpd 以 UID 3000 运行，`ip rule add uidrange 3000-3000 lookup 109` 把它发出的**每一个包**拽进独立路由表；该表默认路由指向 TR069 网关，并有 `unreachable default` 防泄漏兜底。主 WAN 物理上碰不到。内核只需 `CONFIG_FIB_RULES=y`（已验证），不需要 `iptables owner match` / `nft meta skuid`（这套内核没编译）。
+2. **网络级**：TR069 接口 `defaultroute=0` + `peerdns=0` + `ip4table=109`，DHCP 拿到的 IP/DNS 不进主路由表、不进系统 resolv.conf；独立防火墙 zone `input/forward=REJECT` 只放行设备主动出向。
+3. **DNS**：hook 用 `nslookup` 直接查 TR069 下发的 DNS，把 ACS 域名解析成 IP 写回 ACS URL，easycwmpd 零 DNS 查询——**dnsmasq 和系统 DNS 完全不动**。
+
+> 注意：进程级隔离依赖 easycwmpd 以非 root 的 UID 3000 运行。init 脚本会 `touch/chown` PID 文件、授权备份目录；若系统没有该用户（`preinst` 创建失败），会退回 root 运行（隔离降级，但功能不受影响）。
 
 ## 用法
 
@@ -94,14 +117,14 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
 2. 清掉已装的 `openconnect` / `gnutls` / `easycwmp` 符号链接——这步很关键：`scripts/feeds` 的
    `install_src()` 见到包已安装（`installed` 标志）会**直接跳过**，不解掉旧链就会
    继续使用官方 feed 的包。
-3. `./scripts/feeds update zte` + `./scripts/feeds install -p zte openconnect libgnutls easycwmp luci-app-easycwmp`，
+3. `./scripts/feeds update zte` + `./scripts/feeds install -p zte openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069`，
    用 `-p zte` 强制从本仓库选包（官方 `packages` feed 里也有同名的
    `openconnect` / `gnutls` / `easycwmp`，不指定就会抢先被选中）。
 4. 整目录替换 core 包 `package/libs/openssl`（feed 的同名包覆盖不了 core 包）。
 
-脚本末尾会打印 20 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
-没有官方同名链接残留、五个包的版本钉死、三个关键补丁都在、双后端选项存在、
-easycwmp 默认 TR-098。
+脚本末尾会打印 24 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
+没有官方同名链接残留、七个包的版本钉死、三个关键补丁都在、双后端选项存在、
+easycwmp 默认 TR-098、进程隔离用户与脚本就位。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
 
 ### 2. 手动接入（等价步骤）
@@ -111,13 +134,15 @@ easycwmp 默认 TR-098。
 ```sh
 # feeds.conf 顶部（不是追加到末尾）：
 #   src-link zte /path/to/zte-packages
-./scripts/feeds uninstall openconnect libgnutls easycwmp luci-app-easycwmp # 先解掉已装的官方包
-rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnutls package/feeds/*/easycwmp package/feeds/*/luci-app-easycwmp
+./scripts/feeds uninstall openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069 # 先解掉已装的官方包
+rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnutls package/feeds/*/easycwmp package/feeds/*/luci-app-easycwmp package/feeds/*/libmicroxml package/feeds/*/luci-app-zte-tr069
 ./scripts/feeds update zte
 ./scripts/feeds install -p zte openconnect
 ./scripts/feeds install -p zte libgnutls
 ./scripts/feeds install -p zte easycwmp
 ./scripts/feeds install -p zte luci-app-easycwmp
+./scripts/feeds install -p zte libmicroxml
+./scripts/feeds install -p zte luci-app-zte-tr069
 ```
 
 注意不能用 `./scripts/feeds install -a` 之后再来装我们的——那样官方同名包已安装，
@@ -126,6 +151,19 @@ rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnut
 easycwmp 菜单：`Network` → `Utilities` → `easycwmp`（包定义里 `CATEGORY:=Utilities`）。默认数据模型
 TR-098，与之前 PonWrt 上的 apk 一致；要换 TR-181 在 `Configuration → Selected Data Model` 里切。
 LuCI 配置页：`LuCI` → `3. Applications` → `luci-app-easycwmp`，安装后出现在「服务 → EasyCwmp (TR-069)」。
+
+**TR069 专用通道（进程级隔离）**：`luci-app-zte-tr069` 装好后出现在「网络 → TR069 管理通道」。典型用法：
+1. 填 `TR069 VLAN ID`（电信常见 46，按当地实际），`上游物理接口` 保持 auto（自动检测 PON）；
+2. `ACS 域名` 留空自动从 easycwmp 的 URL 提取，hook 会用 TR069 DNS 解析成 IP 写回；
+3. 点「保存并应用」——脚本建 VLAN 子接口 + 独立路由表 + uidrange 规则，并重启 easycwmpd 以 UID 3000 运行。
+上机验证：
+```sh
+ip rule | grep uidrange          # 应看到 uid 3000 -> lookup 109
+ip route show table 109          # 应有 default via <TR069网关> dev <vlan子接口>
+logread | grep zte-tr069         # 应看到 PROCESS ISOLATION active、ACS -> IP
+ps | grep easycwmpd              # 进程用户应为 easycwmp（UID 3000）
+```
+默认 `enabled=0`，不启用时对现有网络零影响。注意本包**不改 dnsmasq、不改 /etc/resolv.conf**——ACS 域名解析在 hook 里用 `nslookup` 直查 TR069 DNS 完成。
 
 菜单里：`Network` → `VPN` → `openconnect`，再进 `Configuration` → `TLS backend` 选后端：
 

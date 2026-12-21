@@ -72,13 +72,30 @@ define Package/easycwmp/conffiles
 /usr/share/easycwmp/defaults
 endef
 
+# Dedicated unprivileged user for process-level network isolation.
+# ip rule uidrange (installed by luci-app-zte-tr069) pins every packet
+# from UID 3000 to the TR069 routing table.
+define Package/easycwmp/preinst
+#!/bin/sh
+[ -z "$${IPKG_INSTROOT}" ] || exit 0
+if ! id easycwmp >/dev/null 2>&1; then
+	adduser -S -u 3000 -G nogroup -h /var/empty -s /bin/false easycwmp 2>/dev/null || \
+		adduser -S -u 3000 -h /var/empty -s /bin/false easycwmp 2>/dev/null || true
+fi
+exit 0
+endef
+
 define Package/easycwmp/install
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/easycwmpd $(1)/usr/sbin
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) $(PKG_BUILD_DIR)/ext/openwrt/config/easycwmp $(1)/etc/config
 	$(INSTALL_DIR) $(1)/etc/init.d
+ifneq ($(wildcard ./files/easycwmpd),)
+	$(INSTALL_BIN) ./files/easycwmpd $(1)/etc/init.d/easycwmpd
+else
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ext/openwrt/init.d/easycwmpd $(1)/etc/init.d
+endif
 ifeq ($(EASYCWMP_BACKUP_DATA_FILE),y)
 	$(INSTALL_DIR) $(1)/etc/easycwmp
 endif

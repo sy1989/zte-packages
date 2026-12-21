@@ -1,0 +1,10 @@
+{
+	"admin/network/zte-tr069": {
+		"title": "TR069 管理通道",
+		"order": 95,
+		"action": {
+			"type": "view",
+			"path": "zte-tr069/main"
+		}
+	}
+}

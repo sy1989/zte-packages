@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Hotplug sync: keep the TR069 table leak-proof and rp_filter relaxed on
+# interface up/down. The heavy lifting (ACS route + DNS tunnel) is in the
+# udhcpc hook; this is a safety net for interface recreate / lease loss.
+
+[ "${INTERFACE:-}" = "tr069_wan" ] || exit 0
+
+uci_get() { uci -q get "$1" 2>/dev/null || printf '%s' "${2:-}"; }
+
+TBL="$(uci_get tr069.main.ip4table 109)"
+case "$TBL" in ''|*[!0-9]*) TBL=109 ;; esac
+[ "$TBL" -ge 1 ] && [ "$TBL" -le 252 ] || TBL=109
+
+# always keep the guard so table lookups never fall through to main
+ip -4 route replace unreachable default metric 65535 table "$TBL" 2>/dev/null || true
+
+for d in default "${DEVICE:-}" tr069_wan; do
+	[ -n "$d" ] && [ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && \
+		echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
+done
+
+exit 0

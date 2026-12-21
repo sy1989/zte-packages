@@ -1,0 +1,191 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# zte-tr069-ctl - manage the TR069 dedicated management channel on ZWRT.
+#
+# Creates an isolated 802.1Q VLAN WAN interface (DHCP, no default route,
+# peer DNS disabled, private routing table) and points easycwmpd at it.
+# Modelled on the ZWRT zte-iptv dedicated-channel pattern but stripped down
+# to what CWMP needs: no bridge, no multicast, no IPoE auth.
+#
+# Usage: zte-tr069-ctl <boot|apply|disable>
+
+IFACE="tr069_wan"
+DEVSEC="tr069_wan_dev"
+
+log() { logger -t zte-tr069 "$*" 2>/dev/null || true; }
+
+uci_get() { uci -q get "$1" 2>/dev/null || printf '%s' "${2:-}"; }
+
+# Locate the physical upstream (PON) netdev. Same discovery order as zte-iptv.
+find_pon_netdev() {
+	local p dev
+	for p in /sys/bus/platform/drivers/zx279133-pon/*/net/*; do
+		[ -d "$p" ] || continue
+		dev="${p##*/}"
+		[ -n "$dev" ] && { printf '%s' "$dev"; return 0; }
+	done
+	dev="$(uci_get pon.main.device)"
+	if [ -n "$dev" ] && [ -d "/sys/class/net/$dev" ]; then
+		printf '%s' "$dev"; return 0
+	fi
+	[ -d /sys/class/net/pon ] && { printf 'pon'; return 0; }
+	return 1
+}
+
+resolve_wan_dev() {
+	local cfg_dev pon_dev wan_u
+	cfg_dev="$(uci_get tr069.main.wan_dev auto)"
+	if [ -n "$cfg_dev" ] && [ "$cfg_dev" != "auto" ]; then
+		printf '%s' "${cfg_dev%%.*}"; return 0
+	fi
+	pon_dev="$(find_pon_netdev 2>/dev/null || true)"
+	[ -n "$pon_dev" ] && { printf '%s' "$pon_dev"; return 0; }
+	wan_u="$(uci_get network.wan.device)"
+	[ -n "$wan_u" ] && { printf '%s' "${wan_u%%.*}"; return 0; }
+	printf 'pon'
+}
+
+# Extract ACS hostname from easycwmp URL (strip scheme, path, port, credentials).
+acs_host() {
+	local url="${1:-}"
+	url="${url#*://}"
+	url="${url#*@}"
+	url="${url%%/*}"
+	url="${url%%:*}"
+	printf '%s' "$url"
+}
+
+# Is the value a plain IPv4 address?
+is_ipv4() {
+	case "$1" in
+		''|*[!0-9.]*) return 1 ;;
+	esac
+	local IFS=.; set -- $1
+	[ "$#" -eq 4 ] || return 1
+	for o in "$@"; do
+		case "$o" in ''|*[!0-9]*) return 1 ;; esac
+		[ "$o" -ge 0 ] && [ "$o" -le 255 ] || return 1
+	done
+	return 0
+}
+
+cleanup_runtime() {
+	local tbl="$1" uid
+	uid="$(uci_get tr069.main.cwmp_uid 3000)"
+	ip -4 route del unreachable default metric 65535 table "$tbl" 2>/dev/null || true
+	ip -4 rule del uidrange "${uid}-${uid}" table "$tbl" 2>/dev/null || true
+}
+
+disable() {
+	local tbl
+	tbl="$(uci_get tr069.main.ip4table 109)"
+	uci -q delete network."$IFACE" 2>/dev/null || true
+	uci -q delete network."$DEVSEC" 2>/dev/null || true
+	uci -q delete firewall.tr069_wan 2>/dev/null || true
+	uci -q delete firewall.tr069_igmp 2>/dev/null || true
+	uci commit network 2>/dev/null || true
+	uci commit firewall 2>/dev/null || true
+	cleanup_runtime "$tbl"
+	# restore easycwmp interface to a sane default if it pointed at us
+	local eif
+	eif="$(uci_get easycwmp.@local[0].interface)"
+	case "$eif" in
+		tr069_wan|eth0.46|*.*) uci set easycwmp.@local[0].interface='eth0' 2>/dev/null; uci commit easycwmp 2>/dev/null || true ;;
+	esac
+	log "TR069 channel disabled"
+}
+
+apply() {
+	local enabled vlan vid prio mac tbl metric wan_dev subif fw uid
+	enabled="$(uci_get tr069.main.enabled 0)"
+	[ "$enabled" = "1" ] || { log "TR069 disabled in config"; disable; return 0; }
+
+	vlan="$(uci_get tr069.main.vlan_id 46)"
+	case "$vlan" in ''|*[!0-9]*) vlan=46 ;; esac
+	[ "$vlan" -ge 1 ] && [ "$vlan" -le 4094 ] || { log "bad vlan_id=$vlan"; return 1; }
+	prio="$(uci_get tr069.main.vlan_prio)"
+	mac="$(uci_get tr069.main.macaddr)"
+	tbl="$(uci_get tr069.main.ip4table 109)"
+	case "$tbl" in ''|*[!0-9]*) tbl=109 ;; esac
+	[ "$tbl" -ge 1 ] && [ "$tbl" -le 252 ] || tbl=109
+	metric="$(uci_get tr069.main.metric 109)"
+	wan_dev="$(resolve_wan_dev)"
+	subif="${wan_dev}.${vlan}"
+	fw="$(uci_get tr069.main.firewall 1)"
+
+	# --- 802.1Q device ---
+	uci -q delete network."$DEVSEC" 2>/dev/null || true
+	uci set network."$DEVSEC"='device'
+	uci set network."$DEVSEC".type='8021q'
+	uci set network."$DEVSEC".ifname="$wan_dev"
+	uci set network."$DEVSEC".vid="$vlan"
+	uci set network."$DEVSEC".name="$subif"
+	uci set network."$DEVSEC".rpfilter='0'
+	uci set network."$DEVSEC".ipv6='0'
+	[ -n "$mac" ] && uci set network."$DEVSEC".macaddr="$mac"
+	[ -n "$prio" ] && uci set network."$DEVSEC".pcp="$prio"
+
+	# --- DHCP interface, isolated ---
+	uci -q delete network."$IFACE" 2>/dev/null || true
+	uci set network."$IFACE"='interface'
+	uci set network."$IFACE".proto='dhcp'
+	uci set network."$IFACE".device="$subif"
+	uci set network."$IFACE".ip4table="$tbl"
+	uci set network."$IFACE".defaultroute='0'
+	uci set network."$IFACE".peerdns='0'
+	uci set network."$IFACE".classlessroute='1'
+	uci set network."$IFACE".ipv6='0'
+	uci set network."$IFACE".metric="$metric"
+
+	# --- firewall zone (isolated, no LAN forwarding) ---
+	if [ "$fw" = "1" ]; then
+		uci -q delete firewall.tr069_wan 2>/dev/null || true
+		uci set firewall.tr069_wan='zone'
+		uci set firewall.tr069_wan.name='tr069_wan'
+		uci set firewall.tr069_wan.input='REJECT'
+		uci set firewall.tr069_wan.output='ACCEPT'
+		uci set firewall.tr069_wan.forward='REJECT'
+		uci set firewall.tr069_wan.masq='1'
+		uci set firewall.tr069_wan.mtu_fix='1'
+		uci add_list firewall.tr069_wan.network="$IFACE"
+	fi
+
+	# point easycwmpd at the VLAN sub-interface (its netlink monitor matches
+	# the interface name from config->local->interface)
+	uci set easycwmp.@local[0].interface="$subif" 2>/dev/null || true
+
+	uci commit network 2>/dev/null || true
+	uci commit firewall 2>/dev/null || true
+	uci commit easycwmp 2>/dev/null || true
+
+	# leak-proof guard route: table never falls through to main when lease is down
+	ip -4 route replace unreachable default metric 65535 table "$tbl" 2>/dev/null || true
+
+	# process-level lock: every packet from the CWMP UID goes to the private
+	# table. Installed immediately (not only on DHCP lease) so it survives
+	# lease changes. Uses uidrange (kernel FIB_RULES), no netfilter dependency.
+	uid="$(uci_get tr069.main.cwmp_uid 3000)"
+	case "$uid" in ''|*[!0-9]*) uid=3000 ;; esac
+	ip -4 rule del uidrange "${uid}-${uid}" table "$tbl" 2>/dev/null || true
+	ip -4 rule add uidrange "${uid}-${uid}" lookup "$tbl" pref 1000 2>/dev/null || true
+
+	# rp_filter=0 so replies to ACS on the secondary interface are not dropped
+	for d in default "$subif" "$wan_dev"; do
+		[ -w "/proc/sys/net/ipv4/conf/$d/rp_filter" ] && \
+			echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
+	done
+
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+	# restart easycwmpd so procd re-launches it under the dedicated UID
+	/etc/init.d/easycwmpd restart >/dev/null 2>&1 || true
+	log "TR069 channel applied: dev=$subif vlan=$vlan table=$tbl uid=$uid PROCESS-ISOLATED"
+}
+
+case "${1:-}" in
+	boot)   apply ;;
+	apply)  apply ;;
+	disable) disable ;;
+	*) echo "Usage: $0 {boot|apply|disable}" >&2; exit 1 ;;
+esac
+exit 0

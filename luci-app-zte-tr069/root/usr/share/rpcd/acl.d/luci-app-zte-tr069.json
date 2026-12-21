@@ -1,0 +1,19 @@
+{
+	"luci-app-zte-tr069": {
+		"description": "Grant access to TR069 dedicated channel configuration",
+		"read": {
+			"uci": [ "tr069", "easycwmp", "network" ],
+			"ubus": {
+				"service": [ "list" ],
+				"rc": [ "list" ],
+				"network.interface": [ "status" ]
+			}
+		},
+		"write": {
+			"uci": [ "tr069" ],
+			"ubus": {
+				"rc": [ "init" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,116 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# udhcpc hook for tr069_wan (dedicated TR069 management interface).
+#
+# PROCESS-LEVEL ISOLATION (primary):
+#   easycwmpd runs as UID 3000 (see easycwmp package). We install
+#     ip rule add uidrange 3000-3000 lookup <TBL>
+#   so EVERY packet emitted by that process leaves via the TR069 VLAN.
+#   The private table has a default route to the TR069 gateway plus a
+#   leak-proof guard, so the process physically cannot reach the main WAN.
+#
+# DNS WITHOUT TOUCHING DNSMASQ:
+#   The ACS hostname is resolved HERE by this hook using nslookup against
+#   the TR069-leased DNS directly (no dnsmasq involved), then the resolved
+#   IP is written into easycwmp's ACS URL. easycwmpd therefore connects by
+#   IP and issues ZERO DNS queries of its own - dnsmasq and the system
+#   /etc/resolv.conf are completely untouched.
+#
+# udhcpc exports: $ip $subnet $gateway $dns $interface $hostname $domain ...
+
+[ "${interface:-}" = "tr069_wan" ] || return 0 2>/dev/null || exit 0
+
+STATE_DIR="/var/run/zte-tr069"
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+uci_get() { uci -q get "$1" 2>/dev/null || printf '%s' "${2:-}"; }
+
+TBL="$(uci_get tr069.main.ip4table 109)"
+case "$TBL" in ''|*[!0-9]*) TBL=109 ;; esac
+[ "$TBL" -ge 1 ] && [ "$TBL" -le 252 ] || TBL=109
+
+CWMP_UID="$(uci_get tr069.main.cwmp_uid 3000)"
+case "$CWMP_UID" in ''|*[!0-9]*) CWMP_UID=3000 ;; esac
+
+DEV="${device:-tr069_wan}"
+
+printf 'ip=%s\ngateway=%s\ndns=%s\ndevice=%s\n' \
+	"${ip:-}" "${gateway:-}" "${dns:-}" "$DEV" > "$STATE_DIR/lease.env"
+
+# --- 1. private table: leak-proof guard + connected + default route ---
+ip -4 route replace unreachable default metric 65535 table "$TBL" 2>/dev/null || true
+
+if [ -n "${ip:-}" ]; then
+	NETWORK=""
+	PREFIX=""
+	eval "$(ipcalc.sh "$ip" "${subnet:-255.255.255.0}" 2>/dev/null || true)"
+	if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
+		ip -4 route replace "${NETWORK}/${PREFIX}" dev "$DEV" scope link src "$ip" table "$TBL" 2>/dev/null || true
+	fi
+	if [ -n "${gateway:-}" ] && [ "$gateway" != "0.0.0.0" ]; then
+		ip -4 route replace "${gateway}/32" dev "$DEV" scope link src "$ip" table "$TBL" 2>/dev/null || true
+		ip -4 route replace default via "$gateway" dev "$DEV" src "$ip" metric 100 table "$TBL" 2>/dev/null || true
+	fi
+fi
+
+# --- 2. process-level lock: UID 3000 -> private table ---
+ip -4 rule del uidrange "${CWMP_UID}-${CWMP_UID}" table "$TBL" 2>/dev/null || true
+ip -4 rule add uidrange "${CWMP_UID}-${CWMP_UID}" lookup "$TBL" pref 1000 2>/dev/null || true
+
+# --- 3. resolve ACS with TR069 DNS, pin the IP into easycwmp (no dnsmasq) ---
+# Keep the original hostname in tr069.main.acs_domain; rewrite acs.url to IP.
+ACS_DOMAIN="$(uci_get tr069.main.acs_domain)"
+ACS_URL="$(uci_get easycwmp.@acs[0].url)"
+
+if [ -z "$ACS_DOMAIN" ] && [ -n "$ACS_URL" ]; then
+	# first time: extract hostname from the URL and remember it, but only if
+	# it is a hostname (not already an IP we injected earlier)
+	_h="${ACS_URL#*://}"
+	_h="${_h#*@}"
+	_h="${_h%%/*}"
+	_h="${_h%%:*}"
+	case "$_h" in
+		''|*[!0-9.]*) ACS_DOMAIN="$_h" ;;
+		*[0-9]*[0-9]*[0-9]*) : ;; # looks like IP, leave acs_domain empty
+	esac
+	# a dotted hostname like acs.example.com also matches [!0-9.]? -> keep
+	case "$_h" in
+		*.*) case "$_h" in *[!0-9.]*) ACS_DOMAIN="$_h" ;; esac ;;
+	esac
+fi
+
+TR069_DNS="${dns%% *}"
+
+if [ -n "$ACS_DOMAIN" ]; then
+	ACS_IP=""
+	[ -n "$TR069_DNS" ] && ACS_IP="$(nslookup "$ACS_DOMAIN" "$TR069_DNS" 2>/dev/null | \
+		awk '/^Address[ 0-9]*:/ { gsub(/^Address[ 0-9]*: /, ""); print; exit }')"
+
+	if [ -n "$ACS_IP" ]; then
+		# rebuild URL: scheme://IP:port/path (drop credentials are kept via @)
+		prefix="${ACS_URL%%://*}://"
+		rest="${ACS_URL#*://}"
+		userinfo=""
+		case "$rest" in
+			*@*) userinfo="${rest%%@*}@"; rest="${rest#*@}" ;;
+		esac
+		portpath="${rest#*[^0-9.]}"   # strip leading host
+		portpath="${rest#"$ACS_DOMAIN"}"
+		newurl="${prefix}${userinfo}${ACS_IP}${portpath}"
+		if [ "$newurl" != "$ACS_URL" ]; then
+			uci set easycwmp.@acs[0].url="$newurl" 2>/dev/null
+			uci commit easycwmp 2>/dev/null
+			logger -t zte-tr069 "ACS $ACS_DOMAIN -> $ACS_IP via TR069 DNS; URL pinned to IP (no dnsmasq)"
+		fi
+		printf 'acs_domain=%s\nacs_ip=%s\nacs_url=%s\n' "$ACS_DOMAIN" "$ACS_IP" "$newurl" >> "$STATE_DIR/lease.env"
+	else
+		logger -t zte-tr069 "WARN: cannot resolve $ACS_DOMAIN via TR069 DNS ${TR069_DNS:-none}; ACS URL unchanged"
+	fi
+fi
+
+# rp_filter=0 on the subif so ACS replies are accepted
+[ -w "/proc/sys/net/ipv4/conf/$DEV/rp_filter" ] && \
+	echo 0 > "/proc/sys/net/ipv4/conf/$DEV/rp_filter" 2>/dev/null || true
+
+logger -t zte-tr069 "PROCESS ISOLATION active: uid $CWMP_UID -> table $TBL via $DEV (gw ${gateway:-none}); dnsmasq untouched"

@@ -1,0 +1,92 @@
+#!/bin/sh /etc/rc.common
+# Copyright (C) 2012-2014 OpenWrt.org
+# Modified for ZWRT TR069 process isolation: run easycwmpd as unprivileged
+# user 'easycwmp' so ip rule uidrange can pin all of its packets to the
+# dedicated TR069 routing table (see luci-app-zte-tr069).
+
+START=90
+
+USE_PROCD=1
+PROG="/usr/sbin/easycwmpd"
+
+# dedicated UID for process-level network isolation
+CWMP_USER="easycwmp"
+CWMP_UID="3000"
+
+UCI_SET="/sbin/uci -q ${UCI_CONFIG_DIR:+-c $UCI_CONFIG_DIR} set"
+UCI_GET="/sbin/uci -q ${UCI_CONFIG_DIR:+-c $UCI_CONFIG_DIR} get"
+UCI_COMMIT="/sbin/uci -q ${UCI_CONFIG_DIR:+-c $UCI_CONFIG_DIR} commit"
+
+init_device_info() {
+	local val oval
+	local change=0
+
+	val=`cat "/etc/device_info" | grep "DEVICE_MANUFACTURER" | cut -f 2 -d '=' | sed -e "s/['\"]//g" -e "s'[]:@/?#[!$&()*+,;=]'_'g"`
+	oval=`$UCI_GET easycwmp.@device[0].manufacturer`
+	[ -n "$val" -a "$val" != "$oval" ] && { $UCI_SET easycwmp.@device[0].manufacturer="$val"; change=1; }
+
+	val=`cat "/etc/device_info" | grep "DEVICE_PRODUCT" | cut -f 2 -d '=' | sed -e "s/['\"]//g" -e "s'[]:@/?#[!$&()*+,;=]'_'g"`
+	oval=`$UCI_GET easycwmp.@device[0].product_class`
+	[ -n "$val" -a "$val" != "$oval" ] && { $UCI_SET easycwmp.@device[0].product_class="$val"; change=1; }
+
+	val=`cat "/etc/device_info" | grep "DEVICE_REVISION" | cut -f 2 -d '=' | sed -e "s/['\"]//g" -e "s'[]:@/?#[!$&()*+,;=]'_'g"`
+	oval=`$UCI_GET easycwmp.@device[0].hardware_version`
+	[ -n "$val" -a "$val" != "$oval" ] && { $UCI_SET easycwmp.@device[0].hardware_version="$val"; change=1; }
+
+	val=`cat "/etc/openwrt_version"`
+	oval=`$UCI_GET easycwmp.@device[0].software_version`
+	[ -n "$val" -a "$val" != "$oval" ] && { $UCI_SET easycwmp.@device[0].software_version="$val"; change=1; }
+
+	[ "$change" = "1" ] && $UCI_COMMIT easycwmp
+}
+
+# Prepare filesystem permissions for the unprivileged CWMP user.
+# easycwmpd writes /var/run/easycwmp.pid and (if backup enabled) a backup
+# directory; both must be writable by CWMP_USER when isolation is on.
+prepare_isolation() {
+	id "$CWMP_USER" >/dev/null 2>&1 || return 1
+
+	# PID file: create it root-owned then hand it to CWMP_USER
+	touch /var/run/easycwmp.pid 2>/dev/null || true
+	chown "$CWMP_USER" /var/run/easycwmp.pid 2>/dev/null || true
+
+	# backup data directory (path from configure --enable-backupdatainconfig)
+	[ -d /etc/easycwmp ] && chown -R "$CWMP_USER" /etc/easycwmp 2>/dev/null || true
+	[ -d /var/easycwmp ] && chown -R "$CWMP_USER" /var/easycwmp 2>/dev/null || true
+
+	return 0
+}
+
+start_service() {
+	local enable=`uci -q get easycwmp.@local[0].enable`
+	if [ "$enable" == "1" ]; then
+		init_device_info
+		procd_open_instance
+
+		# Process-level isolation: run as dedicated UID. ip rule uidrange
+		# (installed by zte-tr069) then pins every packet from this process
+		# to the TR069 routing table. Falls back to root if user missing.
+		if prepare_isolation; then
+			procd_set_param user "$CWMP_USER"
+			logger -t easycwmp "process isolation: UID $CWMP_UID ($CWMP_USER)"
+		fi
+
+		procd_set_param command "$PROG" -f
+		if [ "$1" = "--boot" ];then
+			procd_append_param command --boot
+		else
+			procd_append_param command --getrpcmethod
+		fi
+		procd_set_param respawn "3" "7" "0"
+		procd_close_instance
+	fi
+}
+
+boot() {
+	start --boot
+}
+
+service_triggers()
+{
+	procd_add_reload_trigger easycwmp
+}

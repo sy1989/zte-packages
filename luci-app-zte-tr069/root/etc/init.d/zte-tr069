@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+
+START=97
+STOP=13
+USE_PROCD=1
+
+boot() {
+	/usr/sbin/zte-tr069-ctl boot >/dev/null 2>&1 || true
+}
+
+start_service() {
+	/usr/sbin/zte-tr069-ctl boot >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	/usr/sbin/zte-tr069-ctl apply >/dev/null 2>&1 || true
+}
+
+stop_service() {
+	/usr/sbin/zte-tr069-ctl disable >/dev/null 2>&1 || true
+}
