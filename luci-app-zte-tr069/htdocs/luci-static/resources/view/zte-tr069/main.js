@@ -360,6 +360,12 @@ return view.extend({
 		o.datatype = 'hostname';
 		o.optional = true;
 
+		o = s.option(form.Flag, 'auto_apply', _('自动应用 ACS 下发的 TR069 配置'));
+		o.description = _('开启后，ACS 下发的 ManagementServer 参数（ACS 地址/账号密码、周期上报、' +
+			'Connection Request 账号密码）会由受限 helper 自动写入 easycwmp 配置并生效；' +
+			'其余参数（LAN/WAN/宽带等业务配置）始终只记录展示、不会自动改动。' +
+			'默认关闭：关闭时所有下发内容仅保存在 /var/run/zte-tr069/acs_commands.jsonl 供查看。');
+
 		o = s.option(form.Value, 'cwmp_uid', _('进程隔离 UID'));
 		o.description = _('easycwmpd 运行的专用 UID（默认 3000，由 easycwmp 包创建）。' +
 			'ip rule uidrange 按此 UID 把所有进程流量锁进独立表，这是彻底隔离的关键，不要随意改。');

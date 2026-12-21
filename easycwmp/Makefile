@@ -41,6 +41,7 @@ TARGET_CFLAGS += \
 	-D_GNU_SOURCE \
 	-fcommon
 
+
 TARGET_LDFLAGS += \
 	-Wl,-rpath-link=$(STAGING_DIR)/usr/lib
 
@@ -88,6 +89,12 @@ endef
 define Package/easycwmp/install
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/easycwmpd $(1)/usr/sbin
+ifeq ($(CONFIG_EASYCWMP_SCRIPTS_FULL),y)
+	# Restricted setuid helper for optional TR069 auto-apply (root:root 4755).
+	# getuid()==3000 and a fixed whitelist are enforced inside the binary.
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-tr069-apply $(1)/usr/sbin/zte-tr069-apply
+	chmod 4755 $(1)/usr/sbin/zte-tr069-apply
+endif
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) $(PKG_BUILD_DIR)/ext/openwrt/config/easycwmp $(1)/etc/config
 	$(INSTALL_DIR) $(1)/etc/init.d
@@ -116,6 +123,15 @@ else
 	$(INSTALL_DIR) $(1)/usr/share/easycwmp/functions/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ext/openwrt/scripts/functions/common/ipping_launch $(1)/usr/share/easycwmp/functions/ipping_launch
 endif
+endef
+
+# Build the restricted setuid helper in addition to the normal autotools build.
+define Build/Compile
+	$(call Build/Compile/Default)
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) \
+		-o $(PKG_BUILD_DIR)/zte-tr069-apply ./files/zte-tr069-apply.c \
+		-I$(STAGING_DIR)/usr/include \
+		-L$(STAGING_DIR)/usr/lib -luci $(TARGET_LDFLAGS)
 endef
 
 $(eval $(call BuildPackage,easycwmp))

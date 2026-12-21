@@ -27,3 +27,9 @@ config tr069 'main'
 	option metric '109'
 	# 1 = dedicated firewall zone (input DROP + narrow Connection Request allow, output ACCEPT, masq)
 	option firewall '1'
+	# Optional: auto-apply ACS-downlinked TR069/easycwmp parameters.
+	# 0 (default) = capture & display only, never change config.
+	# 1 = a restricted setuid helper writes ONLY the easycwmp UCI package for
+	#     ManagementServer.* SetParameterValues (URL/credentials/periodic/CR
+	#     user/pass). All other parameters and config packages stay untouched.
+	option auto_apply '0'

@@ -135,8 +135,10 @@ check "TR069 DHCP hook 使用 netifd/udhcpc 正确变量" \
 	"grep -q '\${INTERFACE:-' package/feeds/zte/luci-app-zte-tr069/root/etc/udhcpc.user.d/50-zte-tr069 && grep -q 'DEV=\"\${interface:-}\"' package/feeds/zte/luci-app-zte-tr069/root/etc/udhcpc.user.d/50-zte-tr069 && grep -q 'GW=\"\${router%% \*}\"' package/feeds/zte/luci-app-zte-tr069/root/etc/udhcpc.user.d/50-zte-tr069"
 check "TR069 配置探测与一键套用" \
 	"grep -q 'probe)' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q \"reqopts='43'\" package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q '/usr/sbin/zte-tr069-ctl probe' package/feeds/zte/luci-app-zte-tr069/root/usr/share/rpcd/acl.d/luci-app-zte-tr069.json && grep -q 'buildProbeCard' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js"
-check "TR069 ACS 下发仅捕获展示" \
-	"[ -f package/feeds/zte/easycwmp/files/easycwmp-wrapper ] && grep -q 'easycwmp-real' package/feeds/zte/easycwmp/files/easycwmp-wrapper && grep -q 'acs_commands.jsonl' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q 'acs_downlink' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js"
+check "TR069 ACS 下发默认捕获展示、可选自动应用" \
+	"[ -f package/feeds/zte/easycwmp/files/easycwmp-wrapper ] && grep -q 'easycwmp-real' package/feeds/zte/easycwmp/files/easycwmp-wrapper && grep -q 'acs_commands.jsonl' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q 'acs_downlink' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js && grep -q 'auto_apply' package/feeds/zte/luci-app-zte-tr069/root/etc/config/tr069"
+check "TR069 受限 setuid helper（仅 UID 3000 + 白名单）" \
+	"[ -f package/feeds/zte/easycwmp/files/zte-tr069-apply.c ] && grep -q 'getuid() != CWMP_UID' package/feeds/zte/easycwmp/files/zte-tr069-apply.c && grep -q 'chmod 4755' package/feeds/zte/easycwmp/Makefile && grep -q 'zte-tr069-apply' package/feeds/zte/easycwmp/Makefile && grep -q 'AUTO_APPLY' package/feeds/zte/easycwmp/files/easycwmp-wrapper"
 check "TR069 Connection Request 默认端口 58000" \
 	"[ -f package/feeds/zte/easycwmp/patches/300-default-connection-request-port-58000.patch ] && grep -q 'option port 58000' package/feeds/zte/easycwmp/patches/300-default-connection-request-port-58000.patch && grep -q 'easycwmp.@local\[0\].port 58000' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl"
 check "TR069 运营商 / 省份预设表（含原厂默认凭据）" \

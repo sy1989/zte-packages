@@ -65,7 +65,10 @@ easycwmp/
 ├── Config.in             # 数据模型默认 TR-098（可切 TR-181）
 ├── files/easycwmpd       # 覆盖官方 init：procd_set_param user easycwmp（进程级隔离的关键）
 ├── files/easycwmp-wrapper # 包住 /usr/sbin/easycwmp-real：把 ACS 下发的 JSON 命令保存到
-│                          #   /var/run/zte-tr069/acs_commands.jsonl 供页面展示，不自动生效
+│                          #   /var/run/zte-tr069/acs_commands.jsonl 供页面展示；auto_apply=1 时
+│                          #   仅把白名单内的 TR069 参数交给 helper 自动应用
+├── files/zte-tr069-apply.c # 受限 setuid helper（04755）：仅 UID 3000 可调用、仅固定白名单
+│                          #   参数、仅写 easycwmp 包；默认不启用
 ├── patches/
 │   ├── 100-fix-automake-duplicate-init.patch   # 修 automake 重复 AM_INIT_AUTOMAKE
 │   ├── 200-isolation-bind-local-ip.patch       # 允许非 root(UID 3000) 运行；Connection Request
@@ -105,7 +108,9 @@ luci-app-zte-tr069/
 2. **网络级**：TR069 接口 `defaultroute=0` + `peerdns=0` + `ip4table=109`，DHCP 拿到的 IP/DNS 不进主路由表、不进系统 resolv.conf；独立防火墙 zone `input=DROP` / `forward=REJECT`，仅以一条窄规则放行 `tr069_wan` → 本机 `<easycwmp.@local[0].port>/tcp`（ACS 的 Connection Request，用于主动触发 Inform）。默认端口 **58000**（与 G7615/HX5 原厂 `MgtServer.ConnectionRequestURL` 一致，由 300 号补丁设置），防火墙规则自动跟随该 UCI 值。`DROP` 避免对未知入站回 RST/ICMP 时从主 WAN 泄漏；放行连接后 easycwmpd 的 200 OK / Inform 由 UID 3000 发出，自动走 109 表回 VLAN。
 3. **监听级**：`200-isolation-bind-local-ip.patch` 去掉源码的 `getuid() != 0` 硬性退出，并把 `http_server_init()` 从 `0.0.0.0` 改为只绑定 netlink 从 `easycwmp.@local[0].interface` 动态获取的 DHCP IP；DHCP 换 IP 时 netlink 回调先 `config_load()` 重读 hook 写回的新 ACS URL，再 close + rebind 监听 socket，并触发 `EVENT_VALUE_CHANGE` Inform。LAN/普通 WAN 的 IP 上不存在这个监听端口。
 4. **DNS**：hook 用 `nslookup` 直接查 TR069 下发的 DNS，把 ACS 域名解析成 IP 写回 ACS URL，easycwmpd 零 DNS 查询——**dnsmasq 和系统 DNS 完全不动**。
-5. **ACS 下发只记录不生效**：`/usr/sbin/easycwmp` 是捕获 wrapper，把 ACS 发来的每条 CWMP 命令写入 `/var/run/zte-tr069/acs_commands.jsonl`（上限 128 KiB）后原样转给 `/usr/sbin/easycwmp-real`。因为 easycwmpd 是 UID 3000，无法写 `/etc/config/*`，所以 `SetParameterValues` 等下发内容**不会自动改动设备配置**；页面只展示这些参数供人工参考，没有 setuid root helper。
+5. **ACS 下发：默认只记录，可选自动应用 TR069 自身配置**：`/usr/sbin/easycwmp` 是捕获 wrapper，把 ACS 发来的每条 CWMP 命令写入 `/var/run/zte-tr069/acs_commands.jsonl`（上限 128 KiB）后原样转给 `/usr/sbin/easycwmp-real`。因为 easycwmpd 是 UID 3000，无法写 `/etc/config/*`。
+   - **`tr069.main.auto_apply=0`（默认）**：所有下发内容只展示、绝不改动设备配置。
+   - **`auto_apply=1`（可选）**：仅 `ManagementServer.*` 的 TR069 自身参数（ACS URL/账号密码、周期上报、`ConnectionRequestUsername/Password`）经受限 setuid helper `/usr/sbin/zte-tr069-apply`（04755）自动写入 `easycwmp` 包。这是全设计**唯一**的提权点，且被三重约束：helper 校验 `getuid()==3000`、参数名必须在硬编码白名单、只写 `easycwmp` 一个包——网络/防火墙/无线/宽带等业务配置即使 ACS 下发也**永远只记录展示**。未下发但被业务参数使用的同名路径不在白名单内。不需要时不开启即可回到纯只读。
 
 **VLAN 与 DHCP 变更链路**：与中兴原厂 `zte-iptv` 一致，`find_pon_netdev()` 从 `zx279133-pon` 驱动找到 PON 物理口，`8021q` 子接口建在 PON 上（`pon.<vlan_id>`，默认 `pon.46`）。`/etc/udhcpc.user.d/50-zte-tr069` 在 netifd 的**每个** DHCP 事件（bound / renew / deconfig / leasefail）都会触发：先 flush 109 表旧租约路由、装 `unreachable default` 兜底，再按新的 `$ip` / `$router` / `$interface` 写路由，用 TR069 DNS 重解析 ACS 并写回 URL；租约失效时 109 表只留兜底路由，不回落到主表。
 
@@ -134,9 +139,9 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
    `openconnect` / `gnutls` / `easycwmp`，不指定就会抢先被选中）。
 4. 整目录替换 core 包 `package/libs/openssl`（feed 的同名包覆盖不了 core 包）。
 
-脚本末尾会打印 33 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
+脚本末尾会打印 34 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
 没有官方同名链接残留、七个包的版本钉死、三个关键补丁都在、双后端选项存在、
-easycwmp 默认 TR-098 与 58000 端口、进程隔离用户与脚本、含原厂默认凭据的省份预设表就位。
+easycwmp 默认 TR-098 与 58000 端口、进程隔离用户与脚本、含原厂默认凭据的省份预设表、受限 setuid helper 就位。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
 
 ### 2. 手动接入（等价步骤）
@@ -177,6 +182,8 @@ logread | grep zte-tr069         # 应看到 PROCESS ISOLATION active、ACS -> I
 ps | grep easycwmpd              # 进程用户应为 easycwmp（UID 3000）
 ```
 预设凭据字段映射：`acs_username` / `acs_password` → `easycwmp.@acs[0].username/password`（CPE 向 ACS 发起 Inform 的 HTTP Digest 认证）；`cr_username` / `cr_password` → `easycwmp.@local[0].username/password`（ACS 向 CPE 发起 Connection Request 时的本机 HTTP 认证）。这些是 G7615 原厂 `db_default_*.xml` 中的默认值（电信 `hgw/hgw` + `itms/itms`；移动大多 `cpe/cpe` + `RMS/RMS`，广东 `hgu/hgu`、陕西 `cmcchgw/cmcchgw` 等），设备完成 ITMS 注册后运营商可能改写，届时以实际下发值为准。
+
+**可选：自动应用 ACS 下发配置**。页面「ACS 与 DNS」区的「自动应用 ACS 下发的 TR069 配置」开关对应 `tr069.main.auto_apply`，默认关闭。开启后 ACS 的 `SetParameterValues` 若命中 TR069 自身白名单（ACS URL/账号密码、周期上报、`ConnectionRequestUsername/Password`），由受限 helper 自动写入 `easycwmp` 包；其余下发内容（包括 LAN/WAN/宽带等业务参数）始终只在页面「ACS 下发记录」和 `acs_commands.jsonl` 中展示，不会改动设备。白名单与「一键套用」预设是两套独立入口：前者由 ACS 主动下发触发，后者由你在页面上手动确认。不需要运营商远程改配置时，保持默认关闭即可。
 
 默认 `enabled=0`，不启用时对现有网络零影响。注意本包**不改 dnsmasq、不改 /etc/resolv.conf**——ACS 域名解析在 hook 里用 `nslookup` 直查 TR069 DNS 完成。
 

@@ -5,23 +5,70 @@
 # pipe. This wrapper records every ACS-downlinked command to a local capture
 # file for inspection, then forwards it verbatim to the stock handler.
 #
-# Because easycwmpd runs unprivileged, the stock handler cannot write UCI
-# configuration: ACS SetParameterValues never auto-applies to the device.
-# Captured parameters are display-only; review them in LuCI and apply manually
-# if desired. No setuid helper is used.
+# Auto-apply (off by default): when tr069.main.auto_apply=1, SetParameterValues
+# for TR069/easycwmp's own ManagementServer parameters are handed to the
+# restricted setuid helper /usr/sbin/zte-tr069-apply, which writes ONLY the
+# 'easycwmp' UCI package. All other commands (and all other parameters) stay
+# display-only. The helper itself re-checks UID 3000 and a fixed whitelist,
+# so this wrapper is never a privilege boundary on its own.
 
 REAL="/usr/sbin/easycwmp-real"
+APPLY="/usr/sbin/zte-tr069-apply"
 LOG_DIR="/var/run/zte-tr069"
 LOG="$LOG_DIR/acs_commands.jsonl"
 
+# Only these TR-098 paths may be auto-applied. Kept in sync with the helper's
+# whitelist; filtering here too avoids needless setuid calls.
+is_tr069_param() {
+	case "$1" in
+		InternetGatewayDevice.ManagementServer.URL|\
+		InternetGatewayDevice.ManagementServer.Username|\
+		InternetGatewayDevice.ManagementServer.Password|\
+		InternetGatewayDevice.ManagementServer.PeriodicInformEnable|\
+		InternetGatewayDevice.ManagementServer.PeriodicInformInterval|\
+		InternetGatewayDevice.ManagementServer.PeriodicInformTime|\
+		InternetGatewayDevice.ManagementServer.ParameterKey|\
+		InternetGatewayDevice.ManagementServer.ConnectionRequestUsername|\
+		InternetGatewayDevice.ManagementServer.ConnectionRequestPassword)
+			return 0 ;;
+	esac
+	return 1
+}
+
+# Extract a string field from a flat JSON object line without external deps.
+json_str() {
+	printf '%s' "$1" | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
+auto_apply_line() {
+	local line="$1" cmd param value
+	[ "$AUTO_APPLY" = "1" ] || return 0
+	[ -x "$APPLY" ] || return 0
+	# ACS SetParameterValues arrives as {"command":"set","parameter":...,"argument":...}
+	cmd="$(json_str "$line" command)"
+	[ "$cmd" = "set" ] || return 0
+	param="$(json_str "$line" parameter)"
+	is_tr069_param "$param" || return 0
+	value="$(json_str "$line" argument)"
+	[ -n "$value" ] || return 0
+	"$APPLY" "$param" "$value" >/dev/null 2>&1 || true
+}
+
 if [ "$1" = "--json-input" ]; then
 	mkdir -p "$LOG_DIR" 2>/dev/null || true
+	AUTO_APPLY="$(uci -q get tr069.main.auto_apply 2>/dev/null || printf 0)"
+	[ "$AUTO_APPLY" = "1" ] || AUTO_APPLY=0
 	if [ -w "$LOG_DIR" ] || [ -w "$LOG" ]; then
 		# Bound the capture file on long-running devices (128 KiB).
 		if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 131072 ]; then
 			: > "$LOG" 2>/dev/null || true
 		fi
-		tee -a "$LOG" | exec "$REAL" "$@"
+		# tee the stream to the capture file, and run a read-only side pass
+		# for auto-apply; the real handler still gets the unmodified stream.
+		tee -a "$LOG" | while IFS= read -r line; do
+			auto_apply_line "$line"
+			printf '%s\n' "$line"
+		done | exec "$REAL" "$@"
 	fi
 fi
 
