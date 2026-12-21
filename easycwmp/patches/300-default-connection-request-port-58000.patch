@@ -1,0 +1,15 @@
+Align the default Connection Request listening port with ZTE G7615/HX5
+stock firmware (both China Telecom and China Mobile default configs use
+58000 in MgtServer.ConnectionRequestURL).
+
+--- a/ext/openwrt/config/easycwmp
++++ b/ext/openwrt/config/easycwmp
+@@ -3,7 +3,7 @@
+ config local
+ 	option enable '1'
+ 	option interface eth0
+-	option port 7547
++	option port 58000
+ 	option ubus_socket /var/run/ubus.sock
+ 	option date_format %FT%T%z
+ 	option username easycwmp

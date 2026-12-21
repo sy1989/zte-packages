@@ -84,6 +84,7 @@ return view.extend({
 		var lease = p.lease || {};
 		var sug = p.suggest || {};
 		var vlans = Array.isArray(p.olt_vlans) ? p.olt_vlans : [];
+		var presets = (p.presets && Array.isArray(p.presets.presets)) ? p.presets.presets : [];
 		var rows = [];
 
 		function kv(label, value) {
@@ -108,6 +109,7 @@ return view.extend({
 			lease.acs_url ? E('a', { 'href': lease.acs_url, 'target': '_blank' }, lease.acs_url) :
 			(lease.opt43_text || _('未下发'))));
 		rows.push(kv(_('当前 ACS'), p.current_acs_url || p.current_acs_domain || _('未配置')));
+		rows.push(kv(_('Connection Request 端口'), p.current_cwmp_port || '58000'));
 
 		// ACS downlink commands captured by the easycwmp wrapper. Only displayed:
 		// easycwmpd runs as UID 3000 and cannot write UCI, so nothing is auto-applied.
@@ -176,6 +178,56 @@ return view.extend({
 			]);
 		};
 
+		// Credential-free ISP/province presets from ZTE G7615 stock configurations.
+		var findPreset = function(id) {
+			for (var i = 0; i < presets.length; i++)
+				if (presets[i].id === id)
+					return presets[i];
+			return null;
+		};
+
+		var presetSelect = E('select', {
+			'class': 'cbi-input-select',
+			'style': 'max-width:420px;margin:0 6px 6px 0;'
+		}, [ E('option', { 'value': '' }, _('选择运营商 / 省份预设…')) ].concat(presets.map(function(e) {
+			return E('option', { 'value': e.id },
+				e.isp + ' · ' + e.province + ' (VLAN ' + e.vlan_id + ')');
+		})));
+
+		var applyPreset = function() {
+			var e = findPreset(presetSelect.value);
+			if (!e) {
+				ui.addNotification(null, E('p', {}, _('请先选择一个运营商 / 省份预设')), 'warning');
+				return;
+			}
+			ui.showModal(_('套用运营商 / 省份预设'), [
+				E('p', {}, _('将套用以下原厂预设并立即应用 TR069 通道：')),
+				E('p', { 'style': 'font-weight:bold;word-break:break-all;' },
+					e.isp + ' · ' + e.province + ' / VLAN ' + e.vlan_id + ' / ' + (e.acs_url || '-')),
+				E('p', { 'class': 'spacer' },
+					_('预设仅含 VLAN 与 ACS 地址，不含账号密码；Connection Request 端口默认 58000。应用会重载网络，可能导致短暂断连。')),
+				E('div', { 'class': 'right' }, [
+					btn(_('取消'), false, function() { ui.hideModal(); }),
+					btn(_('套用并应用'), true, function() {
+						ui.hideModal();
+						map.save().then(function() {
+							uci.set('tr069', 'main', 'vlan_id', String(e.vlan_id));
+							uci.set('tr069', 'main', 'enabled', '1');
+							// Empty acs_domain for IP-literal ACS: the hook must not nslookup an IP
+							uci.set('tr069', 'main', 'acs_domain', e.acs_domain || '');
+							if (e.acs_url)
+								uci.set('easycwmp', '@acs[0]', 'url', e.acs_url);
+							return uci.save();
+						}).then(function() {
+							return self.handleApply();
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', {}, _('套用预设失败：%s').format(err)), 'danger');
+						});
+					})
+				])
+			]);
+		};
+
 		return E('fieldset', { 'class': 'cbi-section' }, [
 			E('legend', {}, _('配置探测与一键套用')),
 			E('div', { 'style': 'padding:4px 10px;' }, [
@@ -189,6 +241,12 @@ return view.extend({
 						E('td', { 'style': 'padding:3px 0;color:var(--text-color-secondary);' },
 							_('暂无 ACS 下发参数'))
 					])]),
+				E('div', { 'style': 'margin:8px 0 6px;color:var(--text-color-secondary);' },
+					_('运营商 / 省份预设（源自中兴原厂默认配置，仅 VLAN 与 ACS 地址，不含凭据）')),
+				E('div', { 'style': 'margin-bottom:8px;' }, [
+					presetSelect,
+					btn(_('套用预设'), false, applyPreset)
+				]),
 				E('div', {}, [
 					btn(_('刷新探测'), false, function() {
 						callProbe().then(function(np) {

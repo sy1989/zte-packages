@@ -12,6 +12,8 @@ config tr069 'main'
 	option vlan_prio ''
 	# isolated routing table id (must differ from zte_iptv's 108)
 	option ip4table '109'
+	# Connection Request listening port is easycwmp.@local[0].port (default 58000,
+	# matching ZTE G7615/HX5 stock firmware); firewall automatically follows it.
 	# optional MAC override for the VLAN interface
 	option macaddr ''
 	# ACS hostname (original domain). The udhcpc hook resolves it via the

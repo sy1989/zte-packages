@@ -71,9 +71,10 @@ return view.extend({
 		o.placeholder = 'br-lan';
 		o.rmempty = true;
 
-		o = s.option(form.Value, 'port', _('本地监听端口'));
+		o = s.option(form.Value, 'port', _('本地监听端口'),
+			_('ACS Connection Request 触发端口，默认 58000（对齐中兴原厂固件）。'));
 		o.datatype = 'port';
-		o.placeholder = '7547';
+		o.placeholder = '58000';
 
 		o = s.option(form.ListValue, 'authentication', _('认证方式'));
 		o.value('Digest', 'Digest');

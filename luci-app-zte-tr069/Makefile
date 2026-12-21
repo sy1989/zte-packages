@@ -65,6 +65,9 @@ define Package/luci-app-zte-tr069/install
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/luci-app-zte-tr069.json $(1)/usr/share/rpcd/acl.d/luci-app-zte-tr069.json
 
+	$(INSTALL_DIR) $(1)/usr/share/zte-tr069
+	$(INSTALL_DATA) ./root/usr/share/zte-tr069/presets.json $(1)/usr/share/zte-tr069/presets.json
+
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/zte-tr069
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/zte-tr069/main.js $(1)/www/luci-static/resources/view/zte-tr069/main.js
 endef

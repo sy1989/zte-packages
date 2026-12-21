@@ -1,0 +1,262 @@
+{
+  "note": "Derived from ZTE G7615 stock db_default_*_cfg.xml. No ACS credentials included. Connection Request port is 58000 for all entries.",
+  "cr_port": "58000",
+  "presets": [
+    {
+      "id": "telecom_default",
+      "isp": "中国电信",
+      "province": "通用默认",
+      "vlan_id": "46",
+      "acs_domain": "devacs.edatahome.com",
+      "acs_url": "http://devacs.edatahome.com:9090/ACS-server/ACS"
+    },
+    {
+      "id": "anhui",
+      "isp": "中国移动",
+      "province": "安徽",
+      "vlan_id": "3700",
+      "acs_domain": "rms.ah.chinamobile.com",
+      "acs_url": "http://rms.ah.chinamobile.com:8012"
+    },
+    {
+      "id": "beijing",
+      "isp": "中国移动",
+      "province": "北京",
+      "vlan_id": "4003",
+      "acs_domain": "rms.bjyd.chinamobile.com",
+      "acs_url": "http://rms.bjyd.chinamobile.com:9092/PATH"
+    },
+    {
+      "id": "chongqing",
+      "isp": "中国移动",
+      "province": "重庆",
+      "vlan_id": "3999",
+      "acs_domain": "rms.cq.chinamobile.com",
+      "acs_url": "http://rms.cq.chinamobile.com:8012"
+    },
+    {
+      "id": "fujian",
+      "isp": "中国移动",
+      "province": "福建",
+      "vlan_id": "401",
+      "acs_domain": "rms.fj.chinamobile.com",
+      "acs_url": "http://rms.fj.chinamobile.com:5481"
+    },
+    {
+      "id": "gansu",
+      "isp": "中国移动",
+      "province": "甘肃",
+      "vlan_id": "57",
+      "acs_domain": "rms.gs.chinamobile.com",
+      "acs_url": "http://rms.gs.chinamobile.com:5481/rms-acs/acs"
+    },
+    {
+      "id": "guangdong",
+      "isp": "中国移动",
+      "province": "广东",
+      "vlan_id": "46",
+      "acs_domain": "itms.gd.chinamobile.com",
+      "acs_url": "http://itms.gd.chinamobile.com:8088/itms-server/itms"
+    },
+    {
+      "id": "guangxi",
+      "isp": "中国移动",
+      "province": "广西",
+      "vlan_id": "45",
+      "acs_domain": "acs.gx.chinamobile.com",
+      "acs_url": "http://acs.gx.chinamobile.com:9090/web/tr069"
+    },
+    {
+      "id": "guizhou",
+      "isp": "中国移动",
+      "province": "贵州",
+      "vlan_id": "3950",
+      "acs_domain": "RMS.gz.chinamobile.com",
+      "acs_url": "http://RMS.gz.chinamobile.com:8012"
+    },
+    {
+      "id": "hainan",
+      "isp": "中国移动",
+      "province": "海南",
+      "vlan_id": "99",
+      "acs_domain": "",
+      "acs_url": "http://10.201.87.200:9092/PATH"
+    },
+    {
+      "id": "hebei",
+      "isp": "中国移动",
+      "province": "河北",
+      "vlan_id": "300",
+      "acs_domain": "rms.he.chinamobile.com",
+      "acs_url": "http://rms.he.chinamobile.com:9090/RMS-server/RMS"
+    },
+    {
+      "id": "heilongjiang",
+      "isp": "中国移动",
+      "province": "黑龙江",
+      "vlan_id": "36",
+      "acs_domain": "rms.hlj.chinamobile.com",
+      "acs_url": "http://rms.hlj.chinamobile.com:9090/RMS-server/RMS"
+    },
+    {
+      "id": "henan",
+      "isp": "中国移动",
+      "province": "河南",
+      "vlan_id": "4034",
+      "acs_domain": "rms.ha.chinamobile.com",
+      "acs_url": "http://rms.ha.chinamobile.com:9092/PATH"
+    },
+    {
+      "id": "hubei",
+      "isp": "中国移动",
+      "province": "湖北",
+      "vlan_id": "46",
+      "acs_domain": "RMS.hb.chinamobile.com",
+      "acs_url": "http://RMS.hb.chinamobile.com:5481"
+    },
+    {
+      "id": "hunan",
+      "isp": "中国移动",
+      "province": "湖南",
+      "vlan_id": "38",
+      "acs_domain": "RMS.hn.chinamobile.com",
+      "acs_url": "http://RMS.hn.chinamobile.com:5481"
+    },
+    {
+      "id": "jiangsu",
+      "isp": "中国移动",
+      "province": "江苏",
+      "vlan_id": "4015",
+      "acs_domain": "szjt.js.chinamobile.com",
+      "acs_url": "http://szjt.js.chinamobile.com:8012/"
+    },
+    {
+      "id": "jiangxi",
+      "isp": "中国移动",
+      "province": "江西",
+      "vlan_id": "49",
+      "acs_domain": "rms.jx.chinamobile.com",
+      "acs_url": "http://rms.jx.chinamobile.com:8080/RMS-server/RMS"
+    },
+    {
+      "id": "jilin",
+      "isp": "中国移动",
+      "province": "吉林",
+      "vlan_id": "192",
+      "acs_domain": "rms.jl.chinamobile.com",
+      "acs_url": "http://rms.jl.chinamobile.com:9090/RMS-server/RMS"
+    },
+    {
+      "id": "liaoning",
+      "isp": "中国移动",
+      "province": "辽宁",
+      "vlan_id": "4011",
+      "acs_domain": "rms.ln.chinamobile.com",
+      "acs_url": "http://rms.ln.chinamobile.com:9092/PATH"
+    },
+    {
+      "id": "neimeng",
+      "isp": "中国移动",
+      "province": "内蒙古",
+      "vlan_id": "4005",
+      "acs_domain": "rms.nm.chinamobile.com",
+      "acs_url": "http://rms.nm.chinamobile.com:9090/RMS-server/RMS"
+    },
+    {
+      "id": "ningxia",
+      "isp": "中国移动",
+      "province": "宁夏",
+      "vlan_id": "57",
+      "acs_domain": "dhmp.nx.chinamobile.com",
+      "acs_url": "http://dhmp.nx.chinamobile.com"
+    },
+    {
+      "id": "qinghai",
+      "isp": "中国移动",
+      "province": "青海",
+      "vlan_id": "169",
+      "acs_domain": "RMS.qh.chinamobile.com",
+      "acs_url": "http://RMS.qh.chinamobile.com:5481/RMS-server/RMS"
+    },
+    {
+      "id": "shandong",
+      "isp": "中国移动",
+      "province": "山东",
+      "vlan_id": "1000",
+      "acs_domain": "rms.sd.chinamobile.com",
+      "acs_url": "http://rms.sd.chinamobile.com:9090/RMS-server/RMS"
+    },
+    {
+      "id": "shanghai",
+      "isp": "中国移动",
+      "province": "上海",
+      "vlan_id": "110",
+      "acs_domain": "dhmp.sh.chinamobile.com",
+      "acs_url": "http://dhmp.sh.chinamobile.com:9090/ACS-server/ACS"
+    },
+    {
+      "id": "shanxi2",
+      "isp": "中国移动",
+      "province": "山西",
+      "vlan_id": "46",
+      "acs_domain": "RMS.sxchinamobile.com",
+      "acs_url": "http://RMS.sxchinamobile.com:9090/RMS-server/RMS"
+    },
+    {
+      "id": "shanxi",
+      "isp": "中国移动",
+      "province": "陕西",
+      "vlan_id": "9",
+      "acs_domain": "rms.sn.chinamobile.com",
+      "acs_url": "http://rms.sn.chinamobile.com:9090/ACS-server/ACS"
+    },
+    {
+      "id": "sichuan",
+      "isp": "中国移动",
+      "province": "四川",
+      "vlan_id": "104",
+      "acs_domain": "itms.scmcc.com.cn",
+      "acs_url": "http://itms.scmcc.com.cn:9090/ACS-server/ACS"
+    },
+    {
+      "id": "tianjin",
+      "isp": "中国移动",
+      "province": "天津",
+      "vlan_id": "2583",
+      "acs_domain": "",
+      "acs_url": "http://172.21.2.81:9090/rms-acs/acs"
+    },
+    {
+      "id": "xinjiang",
+      "isp": "中国移动",
+      "province": "新疆",
+      "vlan_id": "8",
+      "acs_domain": "RMS.xjchinamobile.com",
+      "acs_url": "http://RMS.xjchinamobile.com:9123/rms-acs/acs"
+    },
+    {
+      "id": "xizang",
+      "isp": "中国移动",
+      "province": "西藏",
+      "vlan_id": "139",
+      "acs_domain": "rms.xzchinamobile.com",
+      "acs_url": "http://rms.xzchinamobile.com:9090/rms-acs/acs"
+    },
+    {
+      "id": "yunnan",
+      "isp": "中国移动",
+      "province": "云南",
+      "vlan_id": "46",
+      "acs_domain": "rms.yn.chinamobile.com",
+      "acs_url": "http://rms.yn.chinamobile.com:5481/RMS-server/RMS"
+    },
+    {
+      "id": "zhejiang",
+      "isp": "中国移动",
+      "province": "浙江",
+      "vlan_id": "4034",
+      "acs_domain": "acs.zj.chinamobile.com",
+      "acs_url": "http://acs.zj.chinamobile.com:9090/ACS-server/ACS"
+    }
+  ]
+}

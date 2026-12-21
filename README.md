@@ -8,10 +8,10 @@ ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按
 | `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
 | `gnutls/` | `libgnutls` | GnuTLS 3.8.10，带 `_gnutls_set_keys()`（TLS1.2/DTLS1.2）与 `_tls13_set_keys()`（TLS1.3）两个密钥钩子和记录序号导出补丁；openconnect 的 GnuTLS 后端靠它把 DTLS/CSTP 记录交给 ZXSEC。 |
 | `luci-app-openconnect/` | `luci-app-openconnect` | LuCI 状态页：连接状态、ZXSEC 遥测、日志，以及每接口多服务器切换；安装后不自动创建接口，用法见该目录 `README.md`。 |
-| `easycwmp/` | `easycwmp` | TR-069 (CWMP) 客户端 1.8.6，默认 TR-098 数据模型；源码从官方 tarball 下载。init 脚本经 `files/` 覆盖，让 easycwmpd 以专用 UID 3000 运行，供进程级网络隔离。 |
+| `easycwmp/` | `easycwmp` | TR-069 (CWMP) 客户端 1.8.6，默认 TR-098 数据模型、Connection Request 默认端口 58000（对齐中兴原厂）；源码从官方 tarball 下载。init 脚本经 `files/` 覆盖，让 easycwmpd 以专用 UID 3000 运行，供进程级网络隔离。 |
 | `luci-app-easycwmp/` | `luci-app-easycwmp` | LuCI 页面「服务 → EasyCwmp (TR-069)」：ACS 地址/账号、周期上报、设备信息、服务状态与启停；依赖 `easycwmp`。 |
 | `libmicroxml/` | `libmicroxml` | easycwmp 依赖的小型 XML 库（pivasoftware/microxml，锁 2015-03-18 commit）。官方 `libmicroxml.tar.gz` feed 已下线，本包从 GitHub 定点拉取补上。 |
-| `luci-app-zte-tr069/` | `luci-app-zte-tr069` | TR069 专用管理通道（进程级隔离）：建 VLAN 子接口 + 独立路由表，`ip rule uidrange` 把 easycwmpd 的全部流量锁进 VLAN；ACS 域名用 TR069 DNS 解析成 IP 后写回，零 DNS 查询、不碰 dnsmasq。LuCI「网络 → TR069 管理通道」。 |
+| `luci-app-zte-tr069/` | `luci-app-zte-tr069` | TR069 专用管理通道（进程级隔离）：建 VLAN 子接口 + 独立路由表，`ip rule uidrange` 把 easycwmpd 的全部流量锁进 VLAN；ACS 域名用 TR069 DNS 解析成 IP 后写回，零 DNS 查询、不碰 dnsmasq。内置无凭据的运营商/省份预设表。LuCI「网络 → TR069 管理通道」。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 
@@ -68,9 +68,10 @@ easycwmp/
 │                          #   /var/run/zte-tr069/acs_commands.jsonl 供页面展示，不自动生效
 ├── patches/
 │   ├── 100-fix-automake-duplicate-init.patch   # 修 automake 重复 AM_INIT_AUTOMAKE
-│   └── 200-isolation-bind-local-ip.patch       # 允许非 root(UID 3000) 运行；Connection Request
-│                                               #   监听只绑定 netlink 动态获取的 DHCP IP，
-│                                               #   IP 变化时自动重绑（不再监听 0.0.0.0）
+│   ├── 200-isolation-bind-local-ip.patch       # 允许非 root(UID 3000) 运行；Connection Request
+│   │                                           #   监听只绑定 netlink 动态获取的 DHCP IP，
+│   │                                           #   IP 变化时自动重绑（不再监听 0.0.0.0）
+│   └── 300-default-connection-request-port-58000.patch  # 默认 CR 端口 7547→58000（对齐 G7615 原厂）
 ```
 
 > 官方 Makefile 里的 `http://easycwmp.org/download/` 已失效（返回官网 HTML），
@@ -95,12 +96,13 @@ luci-app-zte-tr069/
 ├── root/etc/udhcpc.user.d/50-zte-tr069            # DHCP hook：uidrange 规则 + 独立表默认路由 + ACS 域名解析成 IP + Option 43
 ├── root/etc/hotplug.d/iface/96-zte-tr069          # iface up/down 兜底（guard 路由 + rp_filter）
 ├── root/usr/sbin/zte-tr069-ctl                    # 建 VLAN 子接口 + DHCP 接口 + 防火墙 + uidrange + probe 探测
-└── htdocs/luci-static/resources/view/zte-tr069/main.js  # 探测结果展示 + 一键套用
+├── root/usr/share/zte-tr069/presets.json          # 无凭据运营商/省份预设（电信默认 + 31 个移动省份）
+└── htdocs/luci-static/resources/view/zte-tr069/main.js  # 探测结果展示 + 一键套用 + 预设选择
 ```
 
 **隔离原理**（三层，全都不依赖 netfilter/防火墙规则匹配进程）：
 1. **进程级**：easycwmpd 以 UID 3000 运行，`ip rule add uidrange 3000-3000 lookup 109` 把它发出的**每一个包**拽进独立路由表；该表默认路由指向 TR069 网关，并有 `unreachable default` 防泄漏兜底。主 WAN 物理上碰不到。内核只需 `CONFIG_FIB_RULES=y`（已验证），不需要 `iptables owner match` / `nft meta skuid`（这套内核没编译）。
-2. **网络级**：TR069 接口 `defaultroute=0` + `peerdns=0` + `ip4table=109`，DHCP 拿到的 IP/DNS 不进主路由表、不进系统 resolv.conf；独立防火墙 zone `input=DROP` / `forward=REJECT`，仅以一条窄规则放行 `tr069_wan` → 本机 `<easycwmp.@local[0].port>/tcp`（ACS 的 Connection Request，用于主动触发 Inform）。`DROP` 避免对未知入站回 RST/ICMP 时从主 WAN 泄漏；放行连接后 easycwmpd 的 200 OK / Inform 由 UID 3000 发出，自动走 109 表回 VLAN。
+2. **网络级**：TR069 接口 `defaultroute=0` + `peerdns=0` + `ip4table=109`，DHCP 拿到的 IP/DNS 不进主路由表、不进系统 resolv.conf；独立防火墙 zone `input=DROP` / `forward=REJECT`，仅以一条窄规则放行 `tr069_wan` → 本机 `<easycwmp.@local[0].port>/tcp`（ACS 的 Connection Request，用于主动触发 Inform）。默认端口 **58000**（与 G7615/HX5 原厂 `MgtServer.ConnectionRequestURL` 一致，由 300 号补丁设置），防火墙规则自动跟随该 UCI 值。`DROP` 避免对未知入站回 RST/ICMP 时从主 WAN 泄漏；放行连接后 easycwmpd 的 200 OK / Inform 由 UID 3000 发出，自动走 109 表回 VLAN。
 3. **监听级**：`200-isolation-bind-local-ip.patch` 去掉源码的 `getuid() != 0` 硬性退出，并把 `http_server_init()` 从 `0.0.0.0` 改为只绑定 netlink 从 `easycwmp.@local[0].interface` 动态获取的 DHCP IP；DHCP 换 IP 时 netlink 回调先 `config_load()` 重读 hook 写回的新 ACS URL，再 close + rebind 监听 socket，并触发 `EVENT_VALUE_CHANGE` Inform。LAN/普通 WAN 的 IP 上不存在这个监听端口。
 4. **DNS**：hook 用 `nslookup` 直接查 TR069 下发的 DNS，把 ACS 域名解析成 IP 写回 ACS URL，easycwmpd 零 DNS 查询——**dnsmasq 和系统 DNS 完全不动**。
 5. **ACS 下发只记录不生效**：`/usr/sbin/easycwmp` 是捕获 wrapper，把 ACS 发来的每条 CWMP 命令写入 `/var/run/zte-tr069/acs_commands.jsonl`（上限 128 KiB）后原样转给 `/usr/sbin/easycwmp-real`。因为 easycwmpd 是 UID 3000，无法写 `/etc/config/*`，所以 `SetParameterValues` 等下发内容**不会自动改动设备配置**；页面只展示这些参数供人工参考，没有 setuid root helper。
@@ -132,9 +134,9 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
    `openconnect` / `gnutls` / `easycwmp`，不指定就会抢先被选中）。
 4. 整目录替换 core 包 `package/libs/openssl`（feed 的同名包覆盖不了 core 包）。
 
-脚本末尾会打印 27 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
+脚本末尾会打印 33 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
 没有官方同名链接残留、七个包的版本钉死、三个关键补丁都在、双后端选项存在、
-easycwmp 默认 TR-098、进程隔离用户与脚本就位。
+easycwmp 默认 TR-098 与 58000 端口、进程隔离用户与脚本、无凭据省份预设表就位。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
 
 ### 2. 手动接入（等价步骤）
@@ -163,7 +165,7 @@ TR-098，与之前 PonWrt 上的 apk 一致；要换 TR-181 在 `Configuration �
 LuCI 配置页：`LuCI` → `3. Applications` → `luci-app-easycwmp`，安装后出现在「服务 → EasyCwmp (TR-069)」。
 
 **TR069 专用通道（进程级隔离）**：`luci-app-zte-tr069` 装好后出现在「网络 → TR069 管理通道」。典型用法：
-0. 可选：页面顶部「配置探测与一键套用」会显示 PON 出厂 MAC、OLT 下发 VLAN（`zte-ponctl datapath`）、当前租约与 DHCP Option 43 下发的 ACS；点「一键套用探测配置」直接带入并应用（ACS 账号密码仍需手填）；
+0. 可选：页面顶部「配置探测与一键套用」会显示 PON 出厂 MAC、OLT 下发 VLAN（`zte-ponctl datapath`）、当前租约与 DHCP Option 43 下发的 ACS；点「一键套用探测配置」直接带入并应用，或直接在「运营商 / 省份预设」下拉框选择中国电信默认或 31 个中国移动省份（源自 G7615 原厂默认配置，仅 VLAN 与 ACS 地址，不含凭据）后点「套用预设」（ACS 账号密码仍需手填）；
 1. 填 `TR069 VLAN ID`（电信常见 46，按当地实际），`上游物理接口` 保持 auto（自动检测 PON）；
 2. `ACS 域名` 留空自动从 easycwmp 的 URL 提取，hook 会用 TR069 DNS 解析成 IP 写回；
 3. 点「保存并应用」——脚本建 VLAN 子接口 + 独立路由表 + uidrange 规则，并重启 easycwmpd 以 UID 3000 运行。
