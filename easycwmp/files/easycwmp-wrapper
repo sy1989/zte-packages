@@ -79,7 +79,6 @@ normalize_cr_port() {
 
 auto_apply_line() {
 	local line="$1" cmd param value norm
-	[ "$AUTO_APPLY" = "1" ] || return 0
 	[ -x "$APPLY" ] || return 0
 	# ACS SetParameterValues arrives as {"command":"set","parameter":...,"argument":...}
 	cmd="$(json_str "$line" command)"
@@ -87,14 +86,31 @@ auto_apply_line() {
 	param="$(json_str "$line" parameter)"
 	value="$(json_str "$line" argument)"
 	[ -n "$value" ] || return 0
-	# Connection Request port: normalize either vendor form first.
-	norm="$(normalize_cr_port "$param" "$value")"
-	if [ -n "$norm" ]; then
-		"$APPLY" $norm >/dev/null 2>&1 || true
+
+	# Connection Request port: normalize either vendor form first. Allowed
+	# under AUTO_APPLY (the port is easycwmp's own listener).
+	if [ "$AUTO_APPLY" = "1" ]; then
+		norm="$(normalize_cr_port "$param" "$value")"
+		if [ -n "$norm" ]; then
+			"$APPLY" $norm >/dev/null 2>&1 || true
+			return 0
+		fi
+	fi
+
+	# Standard TR069 self-configuration under AUTO_APPLY.
+	if [ "$AUTO_APPLY" = "1" ] && is_tr069_param "$param"; then
+		"$APPLY" "$param" "$value" >/dev/null 2>&1 || true
 		return 0
 	fi
-	is_tr069_param "$param" || return 0
-	"$APPLY" "$param" "$value" >/dev/null 2>&1 || true
+
+	# Vendor private parameters: each path is opted-in individually via its
+	# UCI 'recv' flag (default 0). The helper re-verifies the flag, so it is
+	# safe to attempt every non-standard set here. No global switch needed.
+	case "$param" in
+		*X_FH_*|*X_CT-COM_*|*X_CMCC_*|*X_CU_*)
+			"$APPLY" --vendor "$param" "$value" >/dev/null 2>&1 || true
+			;;
+	esac
 }
 
 if [ "$1" = "--json-input" ]; then

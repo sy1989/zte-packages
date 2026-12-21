@@ -113,6 +113,10 @@ luci-app-zte-tr069/
    - **`tr069.main.auto_apply=0`（默认）**：所有下发内容只展示、绝不改动设备配置。
    - **`auto_apply=1`（可选）**：仅 `ManagementServer.*` 的 TR069 自身参数（ACS URL/账号密码、周期上报、`ConnectionRequestUsername/Password`）**以及 Connection Request 端口**经受限 setuid helper `/usr/sbin/zte-tr069-apply`（04755）自动写入 `easycwmp` 包。这是全设计**唯一**的提权点，且被三重约束：helper 校验 `getuid()==3000`、参数名必须在硬编码白名单、只写 `easycwmp` 一个包——网络/防火墙/无线/宽带等业务配置即使 ACS 下发也**永远只记录展示**。未下发但被业务参数使用的同名路径不在白名单内。不需要时不开启即可回到纯只读。
    - **Connection Request 端口自动配置**：标准 TR-098 的 `ConnectionRequestURL` 是只读参数，ACS 无法直接改端口，因此 wrapper 从两种非标准下发里提取端口——烽火 `X_FH_ConnectionRequestPort`（纯数字）或 `ConnectionRequestURL`（从 URL 里解析 `:port`），规范化后交给 helper 写入 `easycwmp.@local[0].port`（严格校验 1–65535）。helper 写完后调用无参数的 `/usr/sbin/zte-tr069-port-sync`，后者重跑 `zte-tr069-ctl apply` 更新防火墙放行规则并重启 easycwmpd 重新绑定监听。探测页会显示 ACS 建议端口供核对；端口变更不碰 VLAN/上网/宽带。
+6. **厂商私有参数（发送 / 接收）**：从 G7615/HX5 与 HG5382A 原厂固件逆向出 74 个私有参数（中兴 `X_CT-COM_*`、烽火 `X_FH_*`，含路径/类型/说明），目录存于 `/usr/share/zte-tr069/vendor-params.json`。LuCI「厂商私有参数」页按厂商筛选，逐项勾选**发送**（加入 Inform + 允许 ACS `GetParameterValues` 读取，值由你填写）与**接收**（允许 ACS `SetParameterValues` 写入该行的值）。默认全部关闭，不启用时数据模型里根本不出现这些参数。
+   - 实现：easycwmp 的 TR-098 模块 `files/zte-vendor` 读取 `tr069.@vendor_param[]` 逐项注册——`send=1` 标 forcedinform、`recv=1` 标可写并挂 setcmd；getcmd 从该段 `value` 读，故**上报值是你填的字符串，不会读取光猫真实运行数据**。
+   - 接收走同一受限 helper 的 `--vendor <路径> <值>` 模式：helper 二次校验该路径已作为 `vendor_param` 段存在且 `recv=1`，只写该段的 `value`，不创建/删除段、不接任意 UCI 路径、不碰 shell。wrapper 仅对 `X_FH_* / X_CT-COM_* / X_CMCC_* / X_CU_*` 前缀尝试转发，且受每段 `recv` 开关约束，与全局 `auto_apply` 相互独立。
+   - 这是**参数层的私有字段兼容**，不是 ITMS 业务纳管：不会下发宽带/VLAN/IPTV/语音配置，也不实现 LOID 注册状态机。
 
 **VLAN 与 DHCP 变更链路**：与中兴原厂 `zte-iptv` 一致，`find_pon_netdev()` 从 `zx279133-pon` 驱动找到 PON 物理口，`8021q` 子接口建在 PON 上（`pon.<vlan_id>`，默认 `pon.46`）。`/etc/udhcpc.user.d/50-zte-tr069` 在 netifd 的**每个** DHCP 事件（bound / renew / deconfig / leasefail）都会触发：先 flush 109 表旧租约路由、装 `unreachable default` 兜底，再按新的 `$ip` / `$router` / `$interface` 写路由，用 TR069 DNS 重解析 ACS 并写回 URL；租约失效时 109 表只留兜底路由，不回落到主表。
 
@@ -141,9 +145,9 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
    `openconnect` / `gnutls` / `easycwmp`，不指定就会抢先被选中）。
 4. 整目录替换 core 包 `package/libs/openssl`（feed 的同名包覆盖不了 core 包）。
 
-脚本末尾会打印 35 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
+脚本末尾会打印 36 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
 没有官方同名链接残留、七个包的版本钉死、三个关键补丁都在、双后端选项存在、
-easycwmp 默认 TR-098 与 58000 端口、进程隔离用户与脚本、含原厂默认凭据的省份预设表、受限 setuid helper（含可选的 CR 端口自动配置）就位。
+easycwmp 默认 TR-098 与 58000 端口、进程隔离用户与脚本、含原厂默认凭据的省份预设表、受限 setuid helper（含可选的 CR 端口自动配置）、厂商私有参数发送/接收目录就位。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
 
 ### 2. 手动接入（等价步骤）

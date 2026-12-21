@@ -114,6 +114,9 @@ ifeq ($(CONFIG_EASYCWMP_DATA_MODEL_TR181),y)
 	$(CP) $(PKG_BUILD_DIR)/ext/openwrt/scripts/functions/tr181/* $(1)/usr/share/easycwmp/functions/
 else
 	$(CP) $(PKG_BUILD_DIR)/ext/openwrt/scripts/functions/tr098/* $(1)/usr/share/easycwmp/functions/
+	# Operator-private parameter module (X_CT-COM_* / X_FH_*), user-selected
+	# via /etc/config/tr069; only active when TR-098 is the data model.
+	$(INSTALL_BIN) ./files/zte-vendor $(1)/usr/share/easycwmp/functions/zte-vendor
 endif
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ext/openwrt/scripts/easycwmp.sh $(1)/usr/sbin/easycwmp-real

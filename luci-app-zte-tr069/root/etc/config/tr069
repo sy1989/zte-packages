@@ -33,3 +33,16 @@ config tr069 'main'
 	#     ManagementServer.* SetParameterValues (URL/credentials/periodic/CR
 	#     user/pass). All other parameters and config packages stay untouched.
 	option auto_apply '0'
+# Operator-private parameter rows. Managed from the LuCI "私有参数" panel.
+#   option path  : full TR-098 path (must be under InternetGatewayDevice.)
+#   option type  : xsd:string / xsd:unsignedInt / xsd:boolean / ...
+#   option value : value reported to ACS (send) / last accepted ACS value (recv)
+#   option send  : 1 = expose in Inform + GetParameterValues
+#   option recv  : 1 = accept ACS SetParameterValues (setuid helper re-checks)
+# Uncomment/edit as needed, or use the LuCI panel which writes these sections.
+# config vendor_param 'zte_userinfo_username'
+#	option path 'InternetGatewayDevice.X_CT-COM_UserInfo.UserName'
+#	option type 'xsd:string'
+#	option value ''
+#	option send '0'
+#	option recv '0'

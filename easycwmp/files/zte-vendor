@@ -1,0 +1,86 @@
+#!/bin/sh
+# easycwmp TR-098 data-model module: operator-private parameters.
+#
+# Exposes a user-selected subset of ZTE (X_CT-COM_*) / FiberHome (X_FH_*)
+# private parameters so the ACS can read them in Inform / GetParameterValues
+# ("send"), and - when explicitly allowed - write them back with
+# SetParameterValues ("recv").
+#
+# All state lives in /etc/config/tr069 anonymous-or-named sections of type
+# 'vendor_param':
+#   option path  'InternetGatewayDevice.X_CT-COM_UserInfo.UserName'
+#   option type  'xsd:string'
+#   option value '...'        # value REPORTED to the ACS
+#   option send  '0|1'        # 1 = include in Inform (forcedinform)
+#   option recv  '0|1'        # 1 = writable; ACS writes go through the
+#                             # restricted setuid helper which re-checks recv.
+#
+# This file is sourced by easycwmp.sh from /usr/share/easycwmp/functions/.
+
+# Object prefixes needed for GetParameterNames traversal of the vendor trees.
+# Duplicate prefixes are harmless (prefix_list is a space-separated string).
+VENDOR_PREFIXES=" \
+ $DMROOT.X_CT-COM_UserInfo. \
+ $DMROOT.X_CT-COM_DNSSpeedLimit. \
+ $DMROOT.X_FH_PON_MANAGE. \
+ $DMROOT.X_FH_PON_MANAGE.reginfo. \
+ $DMROOT.X_FH_PERIPHERAL_CONF. \
+ $DMROOT.X_CMCC_UserInfo. \
+ $DMROOT.X_CU_UserInfo. \
+ $DMROOT.DeviceInfo.X_CT-COM_TeleComAccount. \
+ $DMROOT.DeviceInfo.X_CT-COM_RegStatistics. \
+ $DMROOT.DeviceInfo.X_FH_MODULE_LOG. \
+ $DMROOT.DeviceInfo.X_FH_MODULE_LOG.X_FH_LOG_MANAGE. \
+ $DMROOT.DeviceInfo.X_FH_MODULE_LOG.X_FH_LOG_MANAGE.tr069. \
+ $DMROOT.DeviceInfo.X_FH_MODULE_LOG.X_FH_LOG_MANAGE.cfgmgr. \
+ $DMROOT.WANDevice.1.X_CT-COM_EponInterfaceConfig. \
+ $DMROOT.WANDevice.1.X_CT-COM_GponInterfaceConfig. \
+ $DMROOT.LANDevice.1.X_CT-COM_PONInterfaceConfig. \
+"
+prefix_list="$prefix_list $VENDOR_PREFIXES"
+entry_execute_method_list="$entry_execute_method_list entry_execute_method_root_vendor"
+entry_execute_method_list_forcedinform="$entry_execute_method_list_forcedinform entry_execute_method_root_vendor"
+
+# setcmd target: forwards the write to the restricted setuid helper with the
+# UCI section name (never a free-form UCI path). The value is appended by
+# easycwmp.sh as the second argument when eval'ing the set command.
+zte_vendor_set() {
+	local sec="$1" val="$2"
+	/usr/sbin/zte-tr069-apply --vendor "$sec" "$val"
+}
+
+zte_vendor_register_one() {
+	local cfg="$1" path type send recv perm setcmd forced
+	path="$(config_get "$cfg" path)"
+	type="$(config_get "$cfg" type "xsd:string")"
+	send="$(config_get "$cfg" send 0)"
+	recv="$(config_get "$cfg" recv 0)"
+	[ -n "$path" ] || return 0
+	case "$path" in "$DMROOT."*) ;; *) return 0 ;; esac
+
+	perm="0"
+	setcmd=""
+	if [ "$recv" = "1" ]; then
+		perm="1"
+		setcmd="zte_vendor_set $cfg"
+	fi
+	forced=""
+	[ "$send" = "1" ] && forced="1"
+	common_execute_method_param "$path" "$perm" "$UCI_GET tr069.$cfg.value" "$setcmd" "$type" "$forced"
+}
+
+entry_execute_method_root_vendor() {
+	local arg="$1" p
+	case "$arg" in
+		""|"$DMROOT."|"$DMROOT."*) ;;
+		*) return $E_INVALID_PARAMETER_NAME ;;
+	esac
+	# Object nodes for tree traversal (get_name / get_value on a parent).
+	for p in $VENDOR_PREFIXES; do
+		common_execute_method_obj "$p" "0"
+	done
+	# Leaf parameters from UCI configuration.
+	config_load tr069 2>/dev/null || return 0
+	config_foreach zte_vendor_register_one vendor_param
+	return 0
+}

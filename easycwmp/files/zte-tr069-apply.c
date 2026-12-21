@@ -9,18 +9,22 @@
  * This helper is the ONLY privilege escalation in the whole design. It is
  * deliberately tiny and non-generic:
  *   - refuses every caller except real UID 3000 (CWMP_UID);
- *   - accepts only a fixed parameter name + value pair, never a UCI path;
- *   - the parameter name must match one of the hardcoded TR-098
+ *   - standard mode: accepts only a fixed parameter name + value pair, never
+ *     a UCI path; the name must match one of the hardcoded TR-098
  *     ManagementServer entries below;
- *   - only the 'easycwmp' UCI package is ever touched - no network/firewall/
- *     wireless config can be reached even if the caller is compromised;
- *   - no shell, no exec, no environment input -> no injection surface.
+ *   - vendor mode (--vendor <param> <value>): accepts only a TR-098 path that
+ *     already exists as a 'vendor_param' section in /etc/config/tr069 with
+ *     recv=1; the value is written to that section's fixed 'value' option.
+ *     No free-form UCI path, no section creation, no shell, no exec.
+ *   - only the 'easycwmp' and 'tr069' UCI packages are ever touched.
  *
- * Invocation: zte-tr069-apply <parameter> <value>
- *   e.g. zte-tr069-apply InternetGatewayDevice.ManagementServer.URL http://...
+ * Invocation:
+ *   zte-tr069-apply <parameter> <value>
+ *   zte-tr069-apply --vendor <parameter> <value>
  *
  * The caller (easycwmp-wrapper) decides whether to invoke this at all, based
- * on tr069.main.auto_apply. Default off.
+ * on tr069.main.auto_apply (standard params) and the per-section recv flag
+ * (vendor params). Default off.
  */
 
 #include <stdio.h>
@@ -35,6 +39,7 @@
 #endif
 
 #define MAX_VALUE 1024
+#define MAX_VENDOR_PATH 256
 
 /* TR-098 ManagementServer path -> easycwmp UCI target.
    These are the only parameters the ACS is allowed to auto-apply. */
@@ -111,18 +116,19 @@ static const struct whitelist_entry *resolve(const char *param)
 	return NULL;
 }
 
-static int uci_write(const char *section, const char *option, const char *value)
+static int uci_write(const char *package, const char *section,
+                     const char *option, const char *value)
 {
 	struct uci_context *ctx;
 	struct uci_ptr ptr;
-	char path[128];
+	char path[192];
 	int rc = -1;
 
 	ctx = uci_alloc_context();
 	if (!ctx)
 		return -1;
 
-	snprintf(path, sizeof(path), "easycwmp.%s.%s", section, option);
+	snprintf(path, sizeof(path), "%s.%s.%s", package, section, option);
 	memset(&ptr, 0, sizeof(ptr));
 	if (uci_lookup_ptr(ctx, &ptr, path, 1) != UCI_OK)
 		goto done;
@@ -138,14 +144,69 @@ done:
 	return rc;
 }
 
+/*
+ * Vendor private parameters are user-selected in LuCI: each enabled row is
+ * stored as a 'vendor_param' section in /etc/config/tr069 with a fixed
+ * 'path' and recv=1. The ACS can only write to those pre-existing sections,
+ * and only into their 'value' option. Nothing is created or deleted here.
+ */
+static int vendor_write(const char *param, const char *value)
+{
+	struct uci_context *ctx;
+	struct uci_package *pkg = NULL;
+	struct uci_element *e;
+	char section[64] = "";
+	int rc = -1;
+
+	if (!param || !*param || strlen(param) > MAX_VENDOR_PATH)
+		return -1;
+
+	ctx = uci_alloc_context();
+	if (!ctx)
+		return -1;
+	if (uci_load(ctx, "tr069", &pkg) != UCI_OK || !pkg)
+		goto done;
+
+	uci_foreach_element(&pkg->sections, e) {
+		struct uci_section *s = uci_to_section(e);
+		const char *path, *recv;
+
+		if (strcmp(s->type, "vendor_param") != 0)
+			continue;
+		path = uci_lookup_option_string(ctx, s, "path");
+		recv = uci_lookup_option_string(ctx, s, "recv");
+		if (!path || strcmp(path, param) != 0)
+			continue;
+		if (!recv || strcmp(recv, "1") != 0)
+			continue;
+		snprintf(section, sizeof(section), "%s", s->e.name);
+		break;
+	}
+
+done:
+	uci_free_context(ctx);
+	if (!section[0])
+		return -1;
+	return uci_write("tr069", section, "value", value);
+}
+
 int main(int argc, char **argv)
 {
 	const struct whitelist_entry *e;
+	int vendor_mode = 0;
 
 	/* Only the isolated CWMP user may call this helper. setuid root is
 	   harmless to everyone else because of this check. */
 	if (getuid() != CWMP_UID)
 		return 1;
+
+	if (argc >= 2 && !strcmp(argv[1], "--vendor")) {
+		vendor_mode = 1;
+		if (argc != 4 || !value_ok(argv[3]))
+			return 3;
+		return vendor_write(argv[2], argv[3]) == 0 ? 0 : 4;
+	}
+
 	if (argc != 3)
 		return 2;
 
@@ -157,7 +218,7 @@ int main(int argc, char **argv)
 	if (!strcmp(e->option, "port") && !port_ok(argv[2]))
 		return 3;
 
-	if (uci_write(e->section, e->option, argv[2]) != 0)
+	if (uci_write("easycwmp", e->section, e->option, argv[2]) != 0)
 		return 4;
 
 	/* A changed Connection Request port must be reflected in the firewall

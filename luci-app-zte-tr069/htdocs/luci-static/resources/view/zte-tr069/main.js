@@ -281,6 +281,141 @@ return view.extend({
 		]);
 	},
 
+	buildVendorCard: function(p, container, map) {
+		var self = this;
+		var catalog = (p.vendor_catalog && Array.isArray(p.vendor_catalog.params)) ? p.vendor_catalog.params : [];
+		var vendors = (p.vendor_catalog && p.vendor_catalog.vendors) ? p.vendor_catalog.vendors : {};
+		var current = {};
+		(p.vendor_params || []).forEach(function(e) { current[e.path] = e; });
+
+		var sendBox = {}, recvBox = {}, valInput = {}, rowMap = {};
+		var rows = [];
+
+		function mkCheck(checked) {
+			return E('input', { 'type': 'checkbox', 'checked': checked ? true : null,
+				'style': 'width:auto;margin:0;' });
+		}
+
+		catalog.forEach(function(param) {
+			var cur = current[param.path] || {};
+			var send = mkCheck(cur.send === '1');
+			var recv = mkCheck(cur.recv === '1');
+			var val = E('input', {
+				'type': 'text', 'class': 'cbi-input-text', 'value': cur.value || '',
+				'style': 'width:100%;min-width:140px;', 'placeholder': _('上报值')
+			});
+			sendBox[param.id] = send;
+			recvBox[param.id] = recv;
+			valInput[param.id] = val;
+
+			var tr = E('tr', { 'data-vendor': param.vendor }, [
+				E('td', { 'style': 'padding:3px 8px;text-align:center;white-space:nowrap;' }, [
+					send, E('label', {}, _('发送'))
+				]),
+				E('td', { 'style': 'padding:3px 8px;text-align:center;white-space:nowrap;' }, [
+					recv, E('label', {}, _('接收'))
+				]),
+				E('td', { 'style': 'padding:3px 8px;word-break:break-all;' }, param.path),
+				E('td', { 'style': 'padding:3px 8px;white-space:nowrap;color:var(--text-color-secondary);' }, param.type || 'xsd:string'),
+				E('td', { 'style': 'padding:3px 8px;' }, val),
+				E('td', { 'style': 'padding:3px 8px;color:var(--text-color-secondary);' }, param.desc || '')
+			]);
+			rowMap[param.id] = tr;
+			rows.push(tr);
+		});
+
+		if (!rows.length)
+			rows.push(E('tr', {}, [ E('td', { 'colspan': '6', 'style': 'padding:6px 0;color:var(--text-color-secondary);' },
+				_('未找到私有参数目录（/usr/share/zte-tr069/vendor-params.json 缺失）')) ]));
+
+		var vendorFilter = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:200px;margin:0 6px 6px 0;' }, [
+			E('option', { 'value': '' }, _('全部厂商')),
+			E('option', { 'value': 'zte' }, vendors.zte || _('中兴')),
+			E('option', { 'value': 'fiberhome' }, vendors.fiberhome || _('烽火'))
+		]);
+		vendorFilter.addEventListener('change', function() {
+			Object.keys(rowMap).forEach(function(id) {
+				rowMap[id].style.display = (!vendorFilter.value || rowMap[id].getAttribute('data-vendor') === vendorFilter.value) ? '' : 'none';
+			});
+		});
+
+		function setAll(which, state) {
+			catalog.forEach(function(param) {
+				if (vendorFilter.value && param.vendor !== vendorFilter.value)
+					return;
+				(which === 'send' ? sendBox : recvBox)[param.id].checked = state;
+			});
+		}
+
+		function saveVendor(restart) {
+			var sectionIds = {};
+			catalog.forEach(function(param) {
+				var s = sendBox[param.id].checked ? '1' : '0';
+				var r = recvBox[param.id].checked ? '1' : '0';
+				var v = valInput[param.id].value || '';
+				var sec = 'vendor_' + param.id;
+				if (s === '1' || r === '1' || v !== '') {
+					uci.set('tr069', sec, 'vendor_param');
+					uci.set('tr069', sec, 'path', param.path);
+					uci.set('tr069', sec, 'type', param.type || 'xsd:string');
+					uci.set('tr069', sec, 'value', v);
+					uci.set('tr069', sec, 'send', s);
+					uci.set('tr069', sec, 'recv', r);
+					sectionIds[sec] = true;
+				}
+			});
+			// delete stale sections no longer selected / removed from catalog
+			(p.vendor_params || []).forEach(function(e) {
+				if (!sectionIds[e.section])
+					uci.delete('tr069', e.section);
+			});
+			return uci.save().then(function() {
+				if (restart)
+					return callRcInit('easycwmpd', 'restart');
+			}).then(function() {
+				ui.addNotification(null, E('p', {}, _('私有参数选择已保存，将在下一次 Inform 生效。')), 'info');
+				window.setTimeout(function() { location.reload(); }, 1200);
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', {}, _('保存失败：%s').format(err)), 'danger');
+			});
+		}
+
+		return E('fieldset', { 'class': 'cbi-section' }, [
+			E('legend', {}, _('厂商私有参数（发送 / 接收）')),
+			E('div', { 'style': 'padding:4px 10px;' }, [
+				E('div', { 'style': 'color:var(--text-color-secondary);margin-bottom:8px;line-height:1.5;' },
+					_('目录来自中兴 HX5/G7615 与烽火 HG5382A 原厂固件的 X_CT-COM_* / X_FH_* 参数。' +
+					  '勾选“发送”后该参数会随 Inform 上报、ACS 也能读取；勾选“接收”后 ACS 下发的 ' +
+					  'SetParameterValues 会被写入“上报值”栏（每项独立开关，默认全部关闭）。' +
+					  '上报值由你填写，不会读取光猫真实运行状态。')),
+				E('div', { 'style': 'margin-bottom:8px;' }, [
+					vendorFilter,
+					btn(_('全选发送'), false, function() { setAll('send', true); }),
+					btn(_('取消发送'), false, function() { setAll('send', false); }),
+					btn(_('全选接收'), false, function() { setAll('recv', true); }),
+					btn(_('取消接收'), false, function() { setAll('recv', false); })
+				]),
+				E('div', { 'style': 'overflow-x:auto;' }, [
+					E('table', { 'style': 'width:100%;border-collapse:collapse;' }, [
+						E('thead', {}, E('tr', {}, [
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('发送')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('接收')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('参数路径')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('类型')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('上报值 / 接收值')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('说明'))
+						])),
+						E('tbody', {}, rows)
+					])
+				]),
+				E('div', { 'style': 'margin-top:8px;' }, [
+					btn(_('仅保存'), false, function() { saveVendor(false); }),
+					btn(_('保存并立即上报'), true, function() { saveVendor(true); })
+				])
+			])
+		]);
+	},
+
 	render: function(data) {
 		var m, s, o;
 		var st = data[2] || {};
@@ -402,9 +537,11 @@ return view.extend({
 		};
 
 		return m.render().then(function(mapNode) {
-			var container = E('div');
-			container.appendChild(self.buildProbeCard(probeData, container, m));
-			return E('div', {}, [ container, mapNode ]);
+			var probeWrap = E('div');
+			probeWrap.appendChild(self.buildProbeCard(probeData, probeWrap, m));
+			var vendorWrap = E('div');
+			vendorWrap.appendChild(self.buildVendorCard(probeData, vendorWrap, m));
+			return E('div', {}, [ probeWrap, vendorWrap, mapNode ]);
 		});
 	}
 });
