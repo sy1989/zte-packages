@@ -58,6 +58,7 @@ define Package/luci-app-zte-tr069/install
 
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) ./root/usr/sbin/zte-tr069-ctl $(1)/usr/sbin/zte-tr069-ctl
+	$(INSTALL_BIN) ./root/usr/sbin/zte-tr069-port-sync $(1)/usr/sbin/zte-tr069-port-sync
 
 	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
 	$(INSTALL_DATA) ./root/usr/share/luci/menu.d/luci-app-zte-tr069.json $(1)/usr/share/luci/menu.d/luci-app-zte-tr069.json

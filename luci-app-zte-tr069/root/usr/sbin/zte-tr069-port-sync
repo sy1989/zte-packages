@@ -1,0 +1,23 @@
+#!/bin/sh
+# Reload the TR069 channel after ACS auto-applied a new Connection Request
+# port (via the restricted setuid helper). Invoked with NO arguments by
+# /usr/sbin/zte-tr069-apply; all input was already validated in C.
+#
+# Two things must follow a port change:
+#   1. firewall.tr069_connreq.dest_port must match the new port, else the
+#      ACS Connection Request would be dropped by the isolated zone.
+#   2. easycwmpd must rebind its listener: our patched http_server_init()
+#      binds to local->ip:local->port, and a restart is the reliable way to
+#      pick up a changed port (the IP-change netlink path alone won't fire).
+#
+# Re-applying the channel is idempotent and reads the port from UCI, so no
+# value is passed here -> no injection surface.
+
+sleep 1
+
+[ -x /usr/sbin/zte-tr069-ctl ] || exit 0
+
+# Refresh firewall rule + interface wiring from the current UCI state.
+/usr/sbin/zte-tr069-ctl apply >/dev/null 2>&1 || true
+
+exit 0

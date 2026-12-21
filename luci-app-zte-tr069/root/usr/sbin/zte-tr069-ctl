@@ -234,7 +234,7 @@ probe() {
 	local pon_dev factory_mac cur_vlan cur_mac cur_domain cur_url cur_user cur_port
 	local periodic iptv_vlan dp v seen="" vlans="" lease_file
 	local ip gw dns dev opt43 opt43_text acs_opt43 suggest_vlan suggest_acs
-	local capture_file acs_downlink="" line auto_apply
+	local capture_file acs_downlink="" line auto_apply acs_suggest_port="" pline pport
 
 	pon_dev="$(resolve_wan_dev)"
 	factory_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
@@ -299,6 +299,20 @@ probe() {
 			[ -z "$line" ] && continue
 			case "$line" in \{*\}) ;; *) continue ;; esac
 			acs_downlink="${acs_downlink:+${acs_downlink},}${line}"
+			# Pull the most recent ACS-suggested CR port for display. Handle
+			# both the vendor extension and the port inside a CR URL.
+			pline="$(printf '%s' "$line" | grep -oE '"parameter"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -e 's/.*:"//' -e 's/"$//')"
+			case "$pline" in
+				*X_FH_ConnectionRequestPort|*X_CT-COM_ConnectionRequestPort)
+					pport="$(printf '%s' "$line" | grep -oE '"argument"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -e 's/.*:"//' -e 's/"$//')"
+					case "$pport" in ''|*[!0-9]*) ;; *) [ "$pport" -ge 1 ] && [ "$pport" -le 65535 ] && acs_suggest_port="$pport" ;; esac
+					;;
+				*ConnectionRequestURL)
+					pport="$(printf '%s' "$line" | grep -oE '"argument"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -e 's/.*:"//' -e 's/"$//' | sed -e 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##' -e 's#/.*##' -e 's#^.*@##')"
+					case "$pport" in *:[0-9]*) pport="${pport##*:}" ;; *) pport="" ;; esac
+					case "$pport" in ''|*[!0-9]*) ;; *) [ "$pport" -ge 1 ] && [ "$pport" -le 65535 ] && acs_suggest_port="$pport" ;; esac
+					;;
+			esac
 		done <<EOF
 $(tail -n 40 "$capture_file" 2>/dev/null)
 EOF
@@ -316,6 +330,7 @@ EOF
 	printf '  "current_acs_url": "%s",\n' "$(json_escape "$cur_url")"
 	printf '  "current_acs_username": "%s",\n' "$(json_escape "$cur_user")"
 	printf '  "current_cwmp_port": "%s",\n' "$(json_escape "$cur_port")"
+	printf '  "acs_suggest_port": "%s",\n' "$(json_escape "$acs_suggest_port")"
 	printf '  "auto_apply": "%s",\n' "$(json_escape "$auto_apply")"
 	printf '  "periodic_enable": "%s",\n' "$(json_escape "$periodic")"
 	printf '  "lease": {"ip": "%s", "gateway": "%s", "dns": "%s", "device": "%s", "opt43": "%s", "opt43_text": "%s", "acs_url": "%s"},\n' \

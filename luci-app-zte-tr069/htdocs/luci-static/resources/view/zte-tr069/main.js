@@ -109,7 +109,11 @@ return view.extend({
 			lease.acs_url ? E('a', { 'href': lease.acs_url, 'target': '_blank' }, lease.acs_url) :
 			(lease.opt43_text || _('未下发'))));
 		rows.push(kv(_('当前 ACS'), p.current_acs_url || p.current_acs_domain || _('未配置')));
-		rows.push(kv(_('Connection Request 端口'), p.current_cwmp_port || '58000'));
+		var crPort = p.current_cwmp_port || '58000';
+		if (p.acs_suggest_port && p.acs_suggest_port !== crPort)
+			crPort = E('span', {}, [ crPort, ' ', E('em', { 'style': 'color:var(--status-info);font-style:normal;' },
+				_('（ACS 建议 %s）').format(p.acs_suggest_port)) ]);
+		rows.push(kv(_('Connection Request 端口'), crPort));
 
 		// ACS downlink commands captured by the easycwmp wrapper. Only displayed:
 		// easycwmpd runs as UID 3000 and cannot write UCI, so nothing is auto-applied.
@@ -362,8 +366,10 @@ return view.extend({
 
 		o = s.option(form.Flag, 'auto_apply', _('自动应用 ACS 下发的 TR069 配置'));
 		o.description = _('开启后，ACS 下发的 ManagementServer 参数（ACS 地址/账号密码、周期上报、' +
-			'Connection Request 账号密码）会由受限 helper 自动写入 easycwmp 配置并生效；' +
-			'其余参数（LAN/WAN/宽带等业务配置）始终只记录展示、不会自动改动。' +
+			'Connection Request 账号密码）以及 Connection Request 端口（X_FH_ConnectionRequestPort 或 ' +
+			'ConnectionRequestURL 中的端口）会由受限 helper 自动写入 easycwmp 配置并生效；' +
+			'端口变更会自动更新防火墙放行规则并重启 easycwmpd 重新绑定（可能导致短暂断连）。' +
+			'其余参数（LAN/WAN/宽带、VLAN 等业务配置）始终只记录展示、不会自动改动。' +
 			'默认关闭：关闭时所有下发内容仅保存在 /var/run/zte-tr069/acs_commands.jsonl 供查看。');
 
 		o = s.option(form.Value, 'cwmp_uid', _('进程隔离 UID'));

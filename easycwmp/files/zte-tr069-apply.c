@@ -54,6 +54,14 @@ static const struct whitelist_entry whitelist[] = {
 	{ "InternetGatewayDevice.ManagementServer.ParameterKey",          "@acs[0]", "parameter_key"      },
 	{ "InternetGatewayDevice.ManagementServer.ConnectionRequestUsername", "@local[0]", "username"     },
 	{ "InternetGatewayDevice.ManagementServer.ConnectionRequestPassword", "@local[0]", "password"     },
+	/* Connection Request listening port. The stock data model exposes
+	 * ConnectionRequestURL as READ-ONLY, so the ACS cannot set the port via
+	 * a standard parameter. Two non-standard paths are accepted here, both
+	 * normalized to a bare port number by easycwmp-wrapper before invocation:
+	 *   - X_FH_ConnectionRequestPort (ZTE/FiberHome vendor extension)
+	 *   - the port extracted from a ManagementServer.ConnectionRequestURL
+	 * Both map to the same UCI option. The port is range-checked below. */
+	{ "InternetGatewayDevice.ManagementServer.ConnectionRequestPort",     "@local[0]", "port"         },
 	{ NULL, NULL, NULL }
 };
 
@@ -73,6 +81,25 @@ static int value_ok(const char *v)
 			return 0;
 	}
 	return 1;
+}
+
+/* Port values are digits only, 1..65535. Rejecting non-digits here means the
+   wrapper's URL parsing can never inject anything into the UCI write. */
+static int port_ok(const char *v)
+{
+	unsigned long n = 0;
+	const unsigned char *p;
+
+	if (!v || !*v)
+		return 0;
+	for (p = (const unsigned char *)v; *p; p++) {
+		if (*p < '0' || *p > '9')
+			return 0;
+		n = n * 10 + (unsigned long)(*p - '0');
+		if (n > 65535UL)
+			return 0;
+	}
+	return n >= 1 && n <= 65535UL;
 }
 
 static const struct whitelist_entry *resolve(const char *param)
@@ -126,5 +153,20 @@ int main(int argc, char **argv)
 	if (!e || !value_ok(argv[2]))
 		return 3;
 
-	return uci_write(e->section, e->option, argv[2]) == 0 ? 0 : 4;
+	/* The port entry accepts only a validated port number. */
+	if (!strcmp(e->option, "port") && !port_ok(argv[2]))
+		return 3;
+
+	if (uci_write(e->section, e->option, argv[2]) != 0)
+		return 4;
+
+	/* A changed Connection Request port must be reflected in the firewall
+	 * allow rule and in easycwmpd's listener. Invoke a fixed, no-argument
+	 * script (no caller data reaches it) to reload both. Failure to reload
+	 * is non-fatal: the UCI change is already committed and will be picked
+	 * up on the next service restart. */
+	if (!strcmp(e->option, "port"))
+		system("/usr/sbin/zte-tr069-port-sync >/dev/null 2>&1");
+
+	return 0;
 }

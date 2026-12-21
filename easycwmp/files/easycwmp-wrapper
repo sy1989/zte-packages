@@ -40,17 +40,60 @@ json_str() {
 	printf '%s' "$1" | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
 }
 
+# Extract a TCP port from a ConnectionRequestURL like http://1.2.3.4:58000/.
+# Prints the bare port only if it is a plain 1..65535 integer; nothing else.
+port_from_url() {
+	local url="$1" hostport port
+	hostport="$(printf '%s' "$url" | sed -e 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##' -e 's#/.*##' -e 's#^.*@##')"
+	case "$hostport" in
+		*:[0-9]*) port="${hostport##*:}" ;;
+		*) return 1 ;;
+	esac
+	case "$port" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null || return 1
+	printf '%s' "$port"
+}
+
+# Normalize the Connection Request port parameter to the single canonical
+# name the helper whitelists. Two ACS-downlink forms are recognized:
+#   X_FH_ConnectionRequestPort -> argument is the bare port number
+#   ConnectionRequestURL       -> port is parsed out of the URL argument
+# Echoes "<param> <value>" on success, nothing otherwise.
+normalize_cr_port() {
+	local param="$1" value="$2" port=""
+	case "$param" in
+		*X_FH_ConnectionRequestPort|*X_CT-COM_ConnectionRequestPort)
+			port="$value" ;;
+		*ConnectionRequestURL)
+			port="$(port_from_url "$value")" || return 1 ;;
+		*) return 1 ;;
+	esac
+	case "$port" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null || return 1
+	printf '%s\n' "InternetGatewayDevice.ManagementServer.ConnectionRequestPort $port"
+}
+
 auto_apply_line() {
-	local line="$1" cmd param value
+	local line="$1" cmd param value norm
 	[ "$AUTO_APPLY" = "1" ] || return 0
 	[ -x "$APPLY" ] || return 0
 	# ACS SetParameterValues arrives as {"command":"set","parameter":...,"argument":...}
 	cmd="$(json_str "$line" command)"
 	[ "$cmd" = "set" ] || return 0
 	param="$(json_str "$line" parameter)"
-	is_tr069_param "$param" || return 0
 	value="$(json_str "$line" argument)"
 	[ -n "$value" ] || return 0
+	# Connection Request port: normalize either vendor form first.
+	norm="$(normalize_cr_port "$param" "$value")"
+	if [ -n "$norm" ]; then
+		"$APPLY" $norm >/dev/null 2>&1 || true
+		return 0
+	fi
+	is_tr069_param "$param" || return 0
 	"$APPLY" "$param" "$value" >/dev/null 2>&1 || true
 }
 
