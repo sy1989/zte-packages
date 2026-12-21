@@ -17,9 +17,11 @@
 #   IP and issues ZERO DNS queries of its own - dnsmasq and the system
 #   /etc/resolv.conf are completely untouched.
 #
-# udhcpc exports: $ip $subnet $gateway $dns $interface $hostname $domain ...
+# udhcpc exports: $ip $subnet $router $dns $interface $hostname $domain ...
+# netifd exports: $INTERFACE = UCI logical interface name (tr069_wan);
+#   lowercase $interface is the physical netdev (e.g. pon.46), NOT the UCI name.
 
-[ "${interface:-}" = "tr069_wan" ] || return 0 2>/dev/null || exit 0
+[ "${INTERFACE:-${interface:-}}" = "tr069_wan" ] || return 0 2>/dev/null || exit 0
 
 STATE_DIR="/var/run/zte-tr069"
 mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -33,12 +35,21 @@ case "$TBL" in ''|*[!0-9]*) TBL=109 ;; esac
 CWMP_UID="$(uci_get tr069.main.cwmp_uid 3000)"
 case "$CWMP_UID" in ''|*[!0-9]*) CWMP_UID=3000 ;; esac
 
-DEV="${device:-tr069_wan}"
+DEV="${interface:-}"
+[ -n "$DEV" ] || DEV="$(uci_get network.tr069_wan.device)"
+[ -n "$DEV" ] || DEV="tr069_wan"
+
+# busybox udhcpc exports the default gateway list in $router (space separated)
+GW="${router%% *}"
+[ -n "$GW" ] || GW="${gateway:-}"
 
 printf 'ip=%s\ngateway=%s\ndns=%s\ndevice=%s\n' \
-	"${ip:-}" "${gateway:-}" "${dns:-}" "$DEV" > "$STATE_DIR/lease.env"
+	"${ip:-}" "$GW" "${dns:-}" "$DEV" > "$STATE_DIR/lease.env"
 
-# --- 1. private table: leak-proof guard + connected + default route ---
+# --- 1. private table: flush stale lease routes, then guard + new routes ---
+# Runs on every DHCP event (bound/renew/deconfig/leasefail), so an IP change
+# or lease loss never leaves an old gateway/prefix route in the private table.
+ip -4 route flush table "$TBL" 2>/dev/null || true
 ip -4 route replace unreachable default metric 65535 table "$TBL" 2>/dev/null || true
 
 if [ -n "${ip:-}" ]; then
@@ -48,9 +59,9 @@ if [ -n "${ip:-}" ]; then
 	if [ -n "${NETWORK:-}" ] && [ -n "${PREFIX:-}" ]; then
 		ip -4 route replace "${NETWORK}/${PREFIX}" dev "$DEV" scope link src "$ip" table "$TBL" 2>/dev/null || true
 	fi
-	if [ -n "${gateway:-}" ] && [ "$gateway" != "0.0.0.0" ]; then
-		ip -4 route replace "${gateway}/32" dev "$DEV" scope link src "$ip" table "$TBL" 2>/dev/null || true
-		ip -4 route replace default via "$gateway" dev "$DEV" src "$ip" metric 100 table "$TBL" 2>/dev/null || true
+	if [ -n "$GW" ] && [ "$GW" != "0.0.0.0" ]; then
+		ip -4 route replace "${GW}/32" dev "$DEV" scope link src "$ip" table "$TBL" 2>/dev/null || true
+		ip -4 route replace default via "$GW" dev "$DEV" src "$ip" metric 100 table "$TBL" 2>/dev/null || true
 	fi
 fi
 
@@ -113,4 +124,4 @@ fi
 [ -w "/proc/sys/net/ipv4/conf/$DEV/rp_filter" ] && \
 	echo 0 > "/proc/sys/net/ipv4/conf/$DEV/rp_filter" 2>/dev/null || true
 
-logger -t zte-tr069 "PROCESS ISOLATION active: uid $CWMP_UID -> table $TBL via $DEV (gw ${gateway:-none}); dnsmasq untouched"
+logger -t zte-tr069 "PROCESS ISOLATION active: uid $CWMP_UID -> table $TBL via $DEV (gw ${GW:-none}); dnsmasq untouched"

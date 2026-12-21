@@ -99,8 +99,10 @@ luci-app-zte-tr069/
 **隔离原理**（三层，全都不依赖 netfilter/防火墙规则匹配进程）：
 1. **进程级**：easycwmpd 以 UID 3000 运行，`ip rule add uidrange 3000-3000 lookup 109` 把它发出的**每一个包**拽进独立路由表；该表默认路由指向 TR069 网关，并有 `unreachable default` 防泄漏兜底。主 WAN 物理上碰不到。内核只需 `CONFIG_FIB_RULES=y`（已验证），不需要 `iptables owner match` / `nft meta skuid`（这套内核没编译）。
 2. **网络级**：TR069 接口 `defaultroute=0` + `peerdns=0` + `ip4table=109`，DHCP 拿到的 IP/DNS 不进主路由表、不进系统 resolv.conf；独立防火墙 zone `input=DROP` / `forward=REJECT`，仅以一条窄规则放行 `tr069_wan` → 本机 `<easycwmp.@local[0].port>/tcp`（ACS 的 Connection Request，用于主动触发 Inform）。`DROP` 避免对未知入站回 RST/ICMP 时从主 WAN 泄漏；放行连接后 easycwmpd 的 200 OK / Inform 由 UID 3000 发出，自动走 109 表回 VLAN。
-3. **监听级**：`200-isolation-bind-local-ip.patch` 去掉源码的 `getuid() != 0` 硬性退出，并把 `http_server_init()` 从 `0.0.0.0` 改为只绑定 netlink 从 `easycwmp.@local[0].interface` 动态获取的 DHCP IP；DHCP 换 IP 时自动 close + rebind。LAN/普通 WAN 的 IP 上不存在这个监听端口。
+3. **监听级**：`200-isolation-bind-local-ip.patch` 去掉源码的 `getuid() != 0` 硬性退出，并把 `http_server_init()` 从 `0.0.0.0` 改为只绑定 netlink 从 `easycwmp.@local[0].interface` 动态获取的 DHCP IP；DHCP 换 IP 时 netlink 回调先 `config_load()` 重读 hook 写回的新 ACS URL，再 close + rebind 监听 socket，并触发 `EVENT_VALUE_CHANGE` Inform。LAN/普通 WAN 的 IP 上不存在这个监听端口。
 4. **DNS**：hook 用 `nslookup` 直接查 TR069 下发的 DNS，把 ACS 域名解析成 IP 写回 ACS URL，easycwmpd 零 DNS 查询——**dnsmasq 和系统 DNS 完全不动**。
+
+**VLAN 与 DHCP 变更链路**：与中兴原厂 `zte-iptv` 一致，`find_pon_netdev()` 从 `zx279133-pon` 驱动找到 PON 物理口，`8021q` 子接口建在 PON 上（`pon.<vlan_id>`，默认 `pon.46`）。`/etc/udhcpc.user.d/50-zte-tr069` 在 netifd 的**每个** DHCP 事件（bound / renew / deconfig / leasefail）都会触发：先 flush 109 表旧租约路由、装 `unreachable default` 兜底，再按新的 `$ip` / `$router` / `$interface` 写路由，用 TR069 DNS 重解析 ACS 并写回 URL；租约失效时 109 表只留兜底路由，不回落到主表。
 
 > 注意：进程级隔离依赖 easycwmpd 以非 root 的 UID 3000 运行。init 脚本会 `touch/chown` PID 文件、授权备份目录；若系统没有该用户（`preinst` 创建失败），会退回 root 运行（隔离降级，但功能不受影响）。
 
@@ -127,7 +129,7 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
    `openconnect` / `gnutls` / `easycwmp`，不指定就会抢先被选中）。
 4. 整目录替换 core 包 `package/libs/openssl`（feed 的同名包覆盖不了 core 包）。
 
-脚本末尾会打印 24 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
+脚本末尾会打印 25 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
 没有官方同名链接残留、七个包的版本钉死、三个关键补丁都在、双后端选项存在、
 easycwmp 默认 TR-098、进程隔离用户与脚本就位。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。

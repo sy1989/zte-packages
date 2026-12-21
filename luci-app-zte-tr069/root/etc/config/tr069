@@ -23,5 +23,5 @@ config tr069 'main'
 	# created by the easycwmp package (3000).
 	option cwmp_uid '3000'
 	option metric '109'
-	# 1 = create a dedicated firewall zone (input REJECT, output ACCEPT, masq)
+	# 1 = dedicated firewall zone (input DROP + narrow Connection Request allow, output ACCEPT, masq)
 	option firewall '1'

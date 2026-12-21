@@ -1,15 +1,21 @@
 --- a/src/easycwmp.c
 +++ b/src/easycwmp.c
-@@ -145,6 +145,8 @@
+@@ -145,6 +145,14 @@
  
  		if (config->local) FREE(config->local->ip);
  		config->local->ip = strdup(if_addr);
-+		/* rebind Connection Request listener to the new DHCP address */
++		/* ZWRT isolation: reload UCI so the ACS URL pinned to IP by the
++		 * udhcpc hook takes effect, then rebind the listener to the new IP. */
++		config_load();
++		if (config && config->local) {
++			if (config->local->ip) FREE(config->local->ip);
++			config->local->ip = strdup(if_addr);
++		}
 +		http_server_init();
  		break;
  	}
  
-@@ -284,11 +286,6 @@
+@@ -284,11 +292,6 @@
  	setlocale(LC_CTYPE, "");
  	umask(0037);
  
