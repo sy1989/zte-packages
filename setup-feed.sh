@@ -1,6 +1,6 @@
 #!/bin/sh
-# setup-feed.sh - 在 OpenWrt / ImmortalWrt SDK 根目录执行，把本仓库的三个包
-# 确定性地接入构建树，避免官方 feed 的同名包（openconnect / gnutls）抢先被选中。
+# setup-feed.sh - 在 OpenWrt / ImmortalWrt SDK 根目录执行，把本仓库的六个包
+# 确定性地接入构建树，避免官方 feed 的同名包（openconnect / gnutls / easycwmp）抢先被选中。
 #
 # 用法（在 SDK 根目录）：
 #   sh /path/to/zte-packages/setup-feed.sh
@@ -10,7 +10,7 @@
 # 做四件事（可重复执行，幂等）：
 #   1. 在 feeds.conf 顶部注册 src-link zte（已存在则改写路径，不重复添加）；
 #   2. 清掉已装的同名包符号链接（关键：install_src 见 installed 标志会直接跳过）；
-#   3. update + 用 -p zte 显式安装 openconnect / libgnutls；
+#   3. update + 用 -p zte 显式安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml；
 #   4. 整目录替换 core 包 package/libs/openssl（先 rm -rf 再 cp，避免嵌套成 openssl/openssl）。
 # 最后做 PASS/FAIL 验证：符号链接指向本仓库、版本/补丁/后端选项正确。
 
@@ -22,7 +22,7 @@ ZTE_REPO=$(cd "$(dirname "$0")" && pwd)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 [ -f ./scripts/feeds ] || fail "请在 SDK 根目录执行（当前目录没有 scripts/feeds）"
-for d in openssl openconnect gnutls; do
+for d in openssl openconnect gnutls easycwmp luci-app-easycwmp libmicroxml; do
 	[ -d "$ZTE_REPO/$d" ] || fail "$ZTE_REPO 不是完整的 zte-packages（缺 $d/）"
 done
 
@@ -42,12 +42,12 @@ echo "[1/4] feeds.conf 首行: $(head -1 "$CONF")"
 
 # ---- 2. 清掉已装的同名包 ----
 # installed 标志为 1 时 install_src() 直接 return，必须先卸载再装。
-./scripts/feeds uninstall openconnect libgnutls >/dev/null 2>&1 || true
-rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnutls 2>/dev/null || true
+./scripts/feeds uninstall openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml >/dev/null 2>&1 || true
+rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnutls package/feeds/*/easycwmp package/feeds/*/luci-app-easycwmp package/feeds/*/libmicroxml 2>/dev/null || true
 # 过时的 tmp/info/.packageinfo-<name> 会让 is_core_src() 误判同名包为 core
 # （例如之前手动复制过 package/openconnect 的 SDK），install 直接被拒；
 # 删掉强制 prepare-tmpinfo 重新生成。
-rm -f tmp/info/.packageinfo-openconnect tmp/info/.packageinfo-gnutls 2>/dev/null || true
+rm -f tmp/info/.packageinfo-openconnect tmp/info/.packageinfo-gnutls tmp/info/.packageinfo-easycwmp tmp/info/.packageinfo-luci-app-easycwmp tmp/info/.packageinfo-libmicroxml 2>/dev/null || true
 [ -d tmp/info ] && make prepare-tmpinfo OPENWRT_BUILD= >/dev/null 2>&1 || true
 echo "[2/4] 已清除同名包旧链接与过时元数据"
 
@@ -55,7 +55,10 @@ echo "[2/4] 已清除同名包旧链接与过时元数据"
 ./scripts/feeds update zte
 ./scripts/feeds install -p zte openconnect
 ./scripts/feeds install -p zte libgnutls
-echo "[3/4] 已从 zte feed 安装 openconnect / libgnutls"
+./scripts/feeds install -p zte easycwmp
+./scripts/feeds install -p zte luci-app-easycwmp
+./scripts/feeds install -p zte libmicroxml
+echo "[3/4] 已从 zte feed 安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml"
 
 # ---- 4. 替换 core openssl ----
 # openssl 是 core 包，feed 里的同名包不会覆盖它。整目录替换：
@@ -83,12 +86,22 @@ check "openconnect 来自本仓库" \
 	"[ \"\$(readlink -f package/feeds/zte/openconnect 2>/dev/null)\" = \"$ZTE_REPO/openconnect\" ]"
 check "gnutls 来自本仓库" \
 	"[ \"\$(readlink -f package/feeds/zte/gnutls 2>/dev/null)\" = \"$ZTE_REPO/gnutls\" ]"
+check "easycwmp 来自本仓库" \
+	"[ \"\$(readlink -f package/feeds/zte/easycwmp 2>/dev/null)\" = \"$ZTE_REPO/easycwmp\" ]"
+check "luci-app-easycwmp 来自本仓库" \
+	"[ \"\$(readlink -f package/feeds/zte/luci-app-easycwmp 2>/dev/null)\" = \"$ZTE_REPO/luci-app-easycwmp\" ]"
+check "libmicroxml 来自本仓库" \
+	"[ \"\$(readlink -f package/feeds/zte/libmicroxml 2>/dev/null)\" = \"$ZTE_REPO/libmicroxml\" ]"
 
 # 不能有官方 feed 的同名链接残留
 check "无官方 openconnect 链接" \
 	"[ ! -e package/feeds/packages/openconnect ]"
 check "无官方 gnutls 链接" \
 	"[ ! -e package/feeds/packages/gnutls ]"
+check "无官方 easycwmp 链接" \
+	"[ ! -e package/feeds/packages/easycwmp ]"
+check "无官方 luci-app-easycwmp 链接" \
+	"[ ! -e package/feeds/packages/luci-app-easycwmp ]"
 
 # 版本钉死
 check "openconnect 版本 9.12" \
@@ -97,6 +110,16 @@ check "gnutls 版本 3.8.10" \
 	"grep -q '^PKG_VERSION:=3.8.10' package/feeds/zte/gnutls/Makefile"
 check "openssl 版本 3.5.7" \
 	"grep -q '^PKG_VERSION:=3.5.7' package/libs/openssl/Makefile"
+check "easycwmp 版本 1.8.6" \
+	"grep -q '^PKG_VERSION:=1.8.6' package/feeds/zte/easycwmp/Makefile"
+check "easycwmp 默认 TR-098" \
+	"grep -q '^	default EASYCWMP_DATA_MODEL_TR98' package/feeds/zte/easycwmp/Config.in"
+check "luci-app-easycwmp 版本 1.0.0" \
+	"grep -q '^PKG_VERSION:=1.0.0' package/feeds/zte/luci-app-easycwmp/Makefile"
+check "libmicroxml 版本 20150318" \
+	"grep -q '^PKG_VERSION:=20150318' package/feeds/zte/libmicroxml/Makefile"
+check "easycwmp 源码 URL 指向新路径" \
+	"grep -q 'easycwmp.org/downloads/easycwmp/' package/feeds/zte/easycwmp/Makefile"
 
 # 关键补丁都在
 check "openssl keyhook 补丁" \
@@ -140,7 +163,7 @@ fi
 
 echo
 if [ "$rc" -eq 0 ]; then
-	echo "全部 PASS：三个包已正确接入，可以 make menuconfig 了。"
+	echo "全部 PASS：六个包已正确接入，可以 make menuconfig 了。"
 else
 	echo "有 FAIL 项，请检查 feeds.conf 与 package/feeds/zte/ 下的链接。" >&2
 fi

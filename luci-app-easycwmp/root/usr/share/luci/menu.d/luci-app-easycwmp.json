@@ -1,0 +1,14 @@
+{
+	"admin/services/easycwmp": {
+		"title": "EasyCwmp (TR-069)",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "easycwmp/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-easycwmp" ],
+			"uci": { "easycwmp": true }
+		}
+	}
+}

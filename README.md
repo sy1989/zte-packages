@@ -8,6 +8,9 @@ ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按
 | `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
 | `gnutls/` | `libgnutls` | GnuTLS 3.8.10，带 `_gnutls_set_keys()`（TLS1.2/DTLS1.2）与 `_tls13_set_keys()`（TLS1.3）两个密钥钩子和记录序号导出补丁；openconnect 的 GnuTLS 后端靠它把 DTLS/CSTP 记录交给 ZXSEC。 |
 | `luci-app-openconnect/` | `luci-app-openconnect` | LuCI 状态页：连接状态、ZXSEC 遥测、日志，以及每接口多服务器切换；安装后不自动创建接口，用法见该目录 `README.md`。 |
+| `easycwmp/` | `easycwmp` | TR-069 (CWMP) 客户端 1.8.6，默认 TR-098 数据模型；源码随包提供（`src/`），不依赖外部下载。 |
+| `luci-app-easycwmp/` | `luci-app-easycwmp` | LuCI 页面「服务 → EasyCwmp (TR-069)」：ACS 地址/账号、周期上报、设备信息、服务状态与启停；依赖 `easycwmp`。 |
+| `libmicroxml/` | `libmicroxml` | easycwmp 依赖的小型 XML 库（pivasoftware/microxml，锁 2015-03-18 commit）。官方 `libmicroxml.tar.gz` feed 已下线，本包从 GitHub 定点拉取补上。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 
@@ -51,7 +54,27 @@ gnutls/
     └── 110-zxsec-tls13-keyhook.patch  # 本项目新增：导出 TLS1.3 application key + 12B IV
 ```
 
-三个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
+六个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
+
+`easycwmp/` 结构（基于官方 `easycwmp-openwrt-1.8.6-1.tar.gz`，两处改动）：
+```
+easycwmp/
+├── Makefile              # PKG_SOURCE_URL 指向仍可用的 easycwmp-1.8.6.tar.gz + MD5；默认 TR-098
+└── Config.in             # 数据模型默认 TR-098（可切 TR-181）
+```
+
+> 官方 Makefile 里的 `http://easycwmp.org/download/` 已失效（返回官网 HTML），
+> 现改为 `http://easycwmp.org/downloads/easycwmp/`（实测可用，已核 MD5）。
+> `libmicroxml` 官方 feed 包同样下线，见本仓库 `libmicroxml/`。
+
+`luci-app-easycwmp/` 结构：
+```
+luci-app-easycwmp/
+├── Makefile
+├── root/usr/share/luci/menu.d/luci-app-easycwmp.json
+├── root/usr/share/rpcd/acl.d/luci-app-easycwmp.json
+└── htdocs/luci-static/resources/view/easycwmp/overview.js
+```
 
 ## 用法
 
@@ -68,16 +91,17 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
 脚本做四件事，可重复执行（幂等）：
 
 1. 在 `feeds.conf` **顶部**写 `src-link zte <仓库路径>`（已存在则改写，不重复追加）。
-2. 清掉已装的 `openconnect` / `gnutls` 符号链接——这步很关键：`scripts/feeds` 的
+2. 清掉已装的 `openconnect` / `gnutls` / `easycwmp` 符号链接——这步很关键：`scripts/feeds` 的
    `install_src()` 见到包已安装（`installed` 标志）会**直接跳过**，不解掉旧链就会
    继续使用官方 feed 的包。
-3. `./scripts/feeds update zte` + `./scripts/feeds install -p zte openconnect libgnutls`，
+3. `./scripts/feeds update zte` + `./scripts/feeds install -p zte openconnect libgnutls easycwmp luci-app-easycwmp`，
    用 `-p zte` 强制从本仓库选包（官方 `packages` feed 里也有同名的
-   `openconnect` / `gnutls`，不指定就会抢先被选中）。
+   `openconnect` / `gnutls` / `easycwmp`，不指定就会抢先被选中）。
 4. 整目录替换 core 包 `package/libs/openssl`（feed 的同名包覆盖不了 core 包）。
 
-脚本末尾会打印 13 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
-没有官方同名链接残留、三个包的版本钉死、三个关键补丁都在、双后端选项存在。
+脚本末尾会打印 20 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
+没有官方同名链接残留、五个包的版本钉死、三个关键补丁都在、双后端选项存在、
+easycwmp 默认 TR-098。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
 
 ### 2. 手动接入（等价步骤）
@@ -87,15 +111,21 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
 ```sh
 # feeds.conf 顶部（不是追加到末尾）：
 #   src-link zte /path/to/zte-packages
-./scripts/feeds uninstall openconnect libgnutls          # 先解掉已装的官方包
-rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnutls
+./scripts/feeds uninstall openconnect libgnutls easycwmp luci-app-easycwmp # 先解掉已装的官方包
+rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnutls package/feeds/*/easycwmp package/feeds/*/luci-app-easycwmp
 ./scripts/feeds update zte
 ./scripts/feeds install -p zte openconnect
 ./scripts/feeds install -p zte libgnutls
+./scripts/feeds install -p zte easycwmp
+./scripts/feeds install -p zte luci-app-easycwmp
 ```
 
 注意不能用 `./scripts/feeds install -a` 之后再来装我们的——那样官方同名包已安装，
 `-p zte` 也会被 `installed` 标志挡掉。要么先 `uninstall`，要么一开始就只 `-p zte` 装这几个。
+
+easycwmp 菜单：`Network` → `Utilities` → `easycwmp`（包定义里 `CATEGORY:=Utilities`）。默认数据模型
+TR-098，与之前 PonWrt 上的 apk 一致；要换 TR-181 在 `Configuration → Selected Data Model` 里切。
+LuCI 配置页：`LuCI` → `3. Applications` → `luci-app-easycwmp`，安装后出现在「服务 → EasyCwmp (TR-069)」。
 
 菜单里：`Network` → `VPN` → `openconnect`，再进 `Configuration` → `TLS backend` 选后端：
 
@@ -126,6 +156,8 @@ cp -a /path/to/zte-packages/openssl/. package/libs/openssl/
 ```sh
 make package/libs/openssl/compile V=s
 make package/openconnect/compile V=s
+make package/easycwmp/compile V=s
+make package/luci-app-easycwmp/compile V=s
 ```
 
 ### 5. 确认没拉错包
@@ -135,9 +167,14 @@ make package/openconnect/compile V=s
 ```sh
 readlink -f package/feeds/zte/openconnect   # 应指向 <仓库>/openconnect
 readlink -f package/feeds/zte/gnutls        # 应指向 <仓库>/gnutls
+readlink -f package/feeds/zte/easycwmp      # 应指向 <仓库>/easycwmp
+readlink -f package/feeds/zte/luci-app-easycwmp  # 应指向 <仓库>/luci-app-easycwmp
 ls  package/feeds/packages/openconnect      # 应不存在（报错才对）
+ls  package/feeds/packages/easycwmp         # 应不存在（报错才对）
 grep PKG_VERSION package/feeds/zte/openconnect/Makefile   # :=9.12
 grep PKG_VERSION package/libs/openssl/Makefile            # :=3.5.7
+grep PKG_VERSION package/feeds/zte/easycwmp/Makefile      # :=1.8.6
+grep PKG_VERSION package/feeds/zte/luci-app-easycwmp/Makefile  # :=1.0.0
 ```
 
 编译后从日志确认用的是我们的源码和补丁：

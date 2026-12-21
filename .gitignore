@@ -6,3 +6,7 @@
 *.orig
 *~
 .DS_Store
+
+# 本地编译产物（apk）与工作记录，不入库
+dist-tr069/
+.workbuddy/

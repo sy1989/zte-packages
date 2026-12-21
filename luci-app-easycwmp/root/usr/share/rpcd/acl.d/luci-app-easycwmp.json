@@ -1,0 +1,18 @@
+{
+	"luci-app-easycwmp": {
+		"description": "Grant access to EasyCwmp (TR-069 client) configuration",
+		"read": {
+			"uci": [ "easycwmp" ],
+			"ubus": {
+				"service": [ "list" ],
+				"rc": [ "list" ]
+			}
+		},
+		"write": {
+			"uci": [ "easycwmp" ],
+			"ubus": {
+				"rc": [ "init" ]
+			}
+		}
+	}
+}

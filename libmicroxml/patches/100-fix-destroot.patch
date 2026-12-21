@@ -1,0 +1,11 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -50,7 +50,7 @@
+ datarootdir	=	@datarootdir@
+ includedir	=	@includedir@
+ libdir		=	@libdir@
+-BUILDROOT	=	$(DSTROOT)
++BUILDROOT	=	$(DESTDIR)
+ 
+ 
+ #

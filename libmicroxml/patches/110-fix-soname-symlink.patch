@@ -1,0 +1,10 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -159,7 +159,7 @@
+ 	$(RM) $(BUILDROOT)$(libdir)/libmicroxml.so
+ 	$(LN) libmicroxml.so.1.0 $(BUILDROOT)$(libdir)/libmicroxml.so
+ 	$(RM) $(BUILDROOT)$(libdir)/libmicroxml.so.1
+-	$(LN) libmicroxml.so.1.o $(BUILDROOT)$(libdir)/libmicroxml.so.1
++	$(LN) libmicroxml.so.1.0 $(BUILDROOT)$(libdir)/libmicroxml.so.1
+ 
+ install-libmicroxml.sl.1:
