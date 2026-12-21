@@ -114,12 +114,12 @@ return view.extend({
 		o.default = '109';
 
 		o = s.option(form.Value, 'macaddr', _('MAC 地址覆盖'));
-		o.description = _('留空使用物理接口 MAC。');
+		o.description = _('设置 TR069 VLAN 子接口的 MAC（即 DHCP 请求的源 MAC），可用于运营商 MAC 绑定；留空继承 PON 物理口 MAC。');
 		o.datatype = 'macaddr';
 		o.optional = true;
 
 		o = s.option(form.Flag, 'firewall', _('创建独立防火墙区域'));
-		o.description = _('input REJECT / output ACCEPT / 不转发到 LAN，仅允许设备主动访问 ACS。');
+		o.description = _('input DROP / forward REJECT / output ACCEPT，仅精准放行 TR069 VLAN 来的 Connection Request（ACS 触发 Inform）。');
 		o.default = '1';
 
 		/* ---------- ACS 与 DNS ---------- */
