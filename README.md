@@ -11,7 +11,7 @@ ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按
 | `easycwmp/` | `easycwmp` | TR-069 (CWMP) 客户端 1.8.6，默认 TR-098 数据模型、Connection Request 默认端口 58000（对齐中兴原厂）；源码从官方 tarball 下载。init 脚本经 `files/` 覆盖，让 easycwmpd 以专用 UID 3000 运行，供进程级网络隔离。 |
 | `luci-app-easycwmp/` | `luci-app-easycwmp` | LuCI 页面「服务 → EasyCwmp (TR-069)」：ACS 地址/账号、周期上报、设备信息、服务状态与启停；依赖 `easycwmp`。 |
 | `libmicroxml/` | `libmicroxml` | easycwmp 依赖的小型 XML 库（pivasoftware/microxml，锁 2015-03-18 commit）。官方 `libmicroxml.tar.gz` feed 已下线，本包从 GitHub 定点拉取补上。 |
-| `luci-app-zte-tr069/` | `luci-app-zte-tr069` | TR069 专用管理通道（进程级隔离）：建 VLAN 子接口 + 独立路由表，`ip rule uidrange` 把 easycwmpd 的全部流量锁进 VLAN；ACS 域名用 TR069 DNS 解析成 IP 后写回，零 DNS 查询、不碰 dnsmasq。内置无凭据的运营商/省份预设表。LuCI「网络 → TR069 管理通道」。 |
+| `luci-app-zte-tr069/` | `luci-app-zte-tr069` | TR069 专用管理通道（进程级隔离）：建 VLAN 子接口 + 独立路由表，`ip rule uidrange` 把 easycwmpd 的全部流量锁进 VLAN；ACS 域名用 TR069 DNS 解析成 IP 后写回，零 DNS 查询、不碰 dnsmasq。内置含原厂默认账号密码的运营商/省份预设表。LuCI「网络 → TR069 管理通道」。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 
@@ -96,8 +96,8 @@ luci-app-zte-tr069/
 ├── root/etc/udhcpc.user.d/50-zte-tr069            # DHCP hook：uidrange 规则 + 独立表默认路由 + ACS 域名解析成 IP + Option 43
 ├── root/etc/hotplug.d/iface/96-zte-tr069          # iface up/down 兜底（guard 路由 + rp_filter）
 ├── root/usr/sbin/zte-tr069-ctl                    # 建 VLAN 子接口 + DHCP 接口 + 防火墙 + uidrange + probe 探测
-├── root/usr/share/zte-tr069/presets.json          # 无凭据运营商/省份预设（电信默认 + 31 个移动省份）
-└── htdocs/luci-static/resources/view/zte-tr069/main.js  # 探测结果展示 + 一键套用 + 预设选择
+├── root/usr/share/zte-tr069/presets.json          # 原厂预设（电信默认 + 31 个移动省份，含 ACS/CR 默认账号密码）
+└── htdocs/luci-static/resources/view/zte-tr069/main.js  # 探测结果展示 + 一键套用 + 预设选择（含凭据展示）
 ```
 
 **隔离原理**（三层，全都不依赖 netfilter/防火墙规则匹配进程）：
@@ -136,7 +136,7 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
 
 脚本末尾会打印 33 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
 没有官方同名链接残留、七个包的版本钉死、三个关键补丁都在、双后端选项存在、
-easycwmp 默认 TR-098 与 58000 端口、进程隔离用户与脚本、无凭据省份预设表就位。
+easycwmp 默认 TR-098 与 58000 端口、进程隔离用户与脚本、含原厂默认凭据的省份预设表就位。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
 
 ### 2. 手动接入（等价步骤）
@@ -165,7 +165,7 @@ TR-098，与之前 PonWrt 上的 apk 一致；要换 TR-181 在 `Configuration �
 LuCI 配置页：`LuCI` → `3. Applications` → `luci-app-easycwmp`，安装后出现在「服务 → EasyCwmp (TR-069)」。
 
 **TR069 专用通道（进程级隔离）**：`luci-app-zte-tr069` 装好后出现在「网络 → TR069 管理通道」。典型用法：
-0. 可选：页面顶部「配置探测与一键套用」会显示 PON 出厂 MAC、OLT 下发 VLAN（`zte-ponctl datapath`）、当前租约与 DHCP Option 43 下发的 ACS；点「一键套用探测配置」直接带入并应用，或直接在「运营商 / 省份预设」下拉框选择中国电信默认或 31 个中国移动省份（源自 G7615 原厂默认配置，仅 VLAN 与 ACS 地址，不含凭据）后点「套用预设」（ACS 账号密码仍需手填）；
+0. 可选：页面顶部「配置探测与一键套用」会显示 PON 出厂 MAC、OLT 下发 VLAN（`zte-ponctl datapath`）、当前租约与 DHCP Option 43 下发的 ACS；点「一键套用探测配置」直接带入并应用，或直接在「运营商 / 省份预设」下拉框选择中国电信默认或 31 个中国移动省份（源自 G7615 原厂默认配置，下拉项与确认框会显示账号密码）后点「套用预设」——VLAN、ACS URL、ACS 认证账号密码与 Connection Request 认证账号密码一并写入（原厂默认值，运营商注册后可能改写）；
 1. 填 `TR069 VLAN ID`（电信常见 46，按当地实际），`上游物理接口` 保持 auto（自动检测 PON）；
 2. `ACS 域名` 留空自动从 easycwmp 的 URL 提取，hook 会用 TR069 DNS 解析成 IP 写回；
 3. 点「保存并应用」——脚本建 VLAN 子接口 + 独立路由表 + uidrange 规则，并重启 easycwmpd 以 UID 3000 运行。
@@ -176,6 +176,8 @@ ip route show table 109          # 应有 default via <TR069网关> dev <vlan子
 logread | grep zte-tr069         # 应看到 PROCESS ISOLATION active、ACS -> IP
 ps | grep easycwmpd              # 进程用户应为 easycwmp（UID 3000）
 ```
+预设凭据字段映射：`acs_username` / `acs_password` → `easycwmp.@acs[0].username/password`（CPE 向 ACS 发起 Inform 的 HTTP Digest 认证）；`cr_username` / `cr_password` → `easycwmp.@local[0].username/password`（ACS 向 CPE 发起 Connection Request 时的本机 HTTP 认证）。这些是 G7615 原厂 `db_default_*.xml` 中的默认值（电信 `hgw/hgw` + `itms/itms`；移动大多 `cpe/cpe` + `RMS/RMS`，广东 `hgu/hgu`、陕西 `cmcchgw/cmcchgw` 等），设备完成 ITMS 注册后运营商可能改写，届时以实际下发值为准。
+
 默认 `enabled=0`，不启用时对现有网络零影响。注意本包**不改 dnsmasq、不改 /etc/resolv.conf**——ACS 域名解析在 hook 里用 `nslookup` 直查 TR069 DNS 完成。
 
 菜单里：`Network` → `VPN` → `openconnect`，再进 `Configuration` → `TLS backend` 选后端：

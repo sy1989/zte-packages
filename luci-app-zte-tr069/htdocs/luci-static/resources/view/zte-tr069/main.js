@@ -178,7 +178,8 @@ return view.extend({
 			]);
 		};
 
-		// Credential-free ISP/province presets from ZTE G7615 stock configurations.
+		// ISP/province presets from ZTE G7615 stock configurations, including
+		// factory-default ACS and Connection Request credentials.
 		var findPreset = function(id) {
 			for (var i = 0; i < presets.length; i++)
 				if (presets[i].id === id)
@@ -191,7 +192,8 @@ return view.extend({
 			'style': 'max-width:420px;margin:0 6px 6px 0;'
 		}, [ E('option', { 'value': '' }, _('选择运营商 / 省份预设…')) ].concat(presets.map(function(e) {
 			return E('option', { 'value': e.id },
-				e.isp + ' · ' + e.province + ' (VLAN ' + e.vlan_id + ')');
+				e.isp + ' · ' + e.province + ' (VLAN ' + e.vlan_id +
+				', ACS ' + (e.acs_username || '-') + '/' + (e.acs_password || '-') + ')');
 		})));
 
 		var applyPreset = function() {
@@ -204,8 +206,12 @@ return view.extend({
 				E('p', {}, _('将套用以下原厂预设并立即应用 TR069 通道：')),
 				E('p', { 'style': 'font-weight:bold;word-break:break-all;' },
 					e.isp + ' · ' + e.province + ' / VLAN ' + e.vlan_id + ' / ' + (e.acs_url || '-')),
+				E('p', { 'style': 'word-break:break-all;' },
+					_('ACS 认证：%s / %s；Connection Request 认证：%s / %s').format(
+						e.acs_username || '-', e.acs_password || '-',
+						e.cr_username || '-', e.cr_password || '-')),
 				E('p', { 'class': 'spacer' },
-					_('预设仅含 VLAN 与 ACS 地址，不含账号密码；Connection Request 端口默认 58000。应用会重载网络，可能导致短暂断连。')),
+					_('以上为原厂默认凭据，运营商注册后可能改写；套用时一并写入 EasyCwmp。Connection Request 端口默认 58000。应用会重载网络，可能导致短暂断连。')),
 				E('div', { 'class': 'right' }, [
 					btn(_('取消'), false, function() { ui.hideModal(); }),
 					btn(_('套用并应用'), true, function() {
@@ -217,6 +223,15 @@ return view.extend({
 							uci.set('tr069', 'main', 'acs_domain', e.acs_domain || '');
 							if (e.acs_url)
 								uci.set('easycwmp', '@acs[0]', 'url', e.acs_url);
+							// ACS-side HTTP auth and the ACS->CPE Connection Request auth
+							if (e.acs_username)
+								uci.set('easycwmp', '@acs[0]', 'username', e.acs_username);
+							if (e.acs_password)
+								uci.set('easycwmp', '@acs[0]', 'password', e.acs_password);
+							if (e.cr_username)
+								uci.set('easycwmp', '@local[0]', 'username', e.cr_username);
+							if (e.cr_password)
+								uci.set('easycwmp', '@local[0]', 'password', e.cr_password);
 							return uci.save();
 						}).then(function() {
 							return self.handleApply();
@@ -242,7 +257,7 @@ return view.extend({
 							_('暂无 ACS 下发参数'))
 					])]),
 				E('div', { 'style': 'margin:8px 0 6px;color:var(--text-color-secondary);' },
-					_('运营商 / 省份预设（源自中兴原厂默认配置，仅 VLAN 与 ACS 地址，不含凭据）')),
+					_('运营商 / 省份预设（源自中兴原厂默认配置，含 ACS 与 Connection Request 默认账号密码）')),
 				E('div', { 'style': 'margin-bottom:8px;' }, [
 					presetSelect,
 					btn(_('套用预设'), false, applyPreset)

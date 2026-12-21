@@ -139,8 +139,8 @@ check "TR069 ACS 下发仅捕获展示" \
 	"[ -f package/feeds/zte/easycwmp/files/easycwmp-wrapper ] && grep -q 'easycwmp-real' package/feeds/zte/easycwmp/files/easycwmp-wrapper && grep -q 'acs_commands.jsonl' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q 'acs_downlink' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js"
 check "TR069 Connection Request 默认端口 58000" \
 	"[ -f package/feeds/zte/easycwmp/patches/300-default-connection-request-port-58000.patch ] && grep -q 'option port 58000' package/feeds/zte/easycwmp/patches/300-default-connection-request-port-58000.patch && grep -q 'easycwmp.@local\[0\].port 58000' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl"
-check "TR069 运营商 / 省份无凭据预设表" \
-	"[ -f package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/presets.json ] && grep -q 'presets.json' package/feeds/zte/luci-app-zte-tr069/Makefile && grep -q 'applyPreset' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js"
+check "TR069 运营商 / 省份预设表（含原厂默认凭据）" \
+	"[ -f package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/presets.json ] && grep -q 'acs_username' package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/presets.json && grep -q 'cr_password' package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/presets.json && grep -q 'presets.json' package/feeds/zte/luci-app-zte-tr069/Makefile && grep -q 'applyPreset' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js"
 
 # 关键补丁都在
 check "openssl keyhook 补丁" \
