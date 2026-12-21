@@ -1,18 +1,25 @@
 {
 	"luci-app-zte-tr069": {
-		"description": "Grant access to TR069 dedicated channel configuration",
+		"description": "Grant access to TR069 dedicated channel configuration and discovery",
 		"read": {
-			"uci": [ "tr069", "easycwmp", "network" ],
+			"cgi-io": [ "exec" ],
+			"uci": [ "tr069", "easycwmp", "network", "zte_iptv" ],
 			"ubus": {
 				"service": [ "list" ],
 				"rc": [ "list" ],
-				"network.interface": [ "status" ]
+				"network.interface": [ "status", "dump" ],
+				"file": [ "exec", "read", "stat" ]
+			},
+			"file": {
+				"/usr/sbin/zte-tr069-ctl probe": [ "exec" ],
+				"/var/run/zte-tr069/lease.env": [ "read" ]
 			}
 		},
 		"write": {
-			"uci": [ "tr069" ],
+			"uci": [ "tr069", "easycwmp" ],
 			"ubus": {
-				"rc": [ "init" ]
+				"rc": [ "init" ],
+				"uci": [ "commit" ]
 			}
 		}
 	}

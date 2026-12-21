@@ -133,6 +133,8 @@ check "TR069 Connection Request 精准放行" \
 	"grep -q \"input='DROP'\" package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q 'Allow-TR069-ConnectionRequest' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl"
 check "TR069 DHCP hook 使用 netifd/udhcpc 正确变量" \
 	"grep -q '\${INTERFACE:-' package/feeds/zte/luci-app-zte-tr069/root/etc/udhcpc.user.d/50-zte-tr069 && grep -q 'DEV=\"\${interface:-}\"' package/feeds/zte/luci-app-zte-tr069/root/etc/udhcpc.user.d/50-zte-tr069 && grep -q 'GW=\"\${router%% \*}\"' package/feeds/zte/luci-app-zte-tr069/root/etc/udhcpc.user.d/50-zte-tr069"
+check "TR069 配置探测与一键套用" \
+	"grep -q 'probe)' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q \"reqopts='43'\" package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q '/usr/sbin/zte-tr069-ctl probe' package/feeds/zte/luci-app-zte-tr069/root/usr/share/rpcd/acl.d/luci-app-zte-tr069.json && grep -q 'buildProbeCard' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js"
 
 # 关键补丁都在
 check "openssl keyhook 补丁" \

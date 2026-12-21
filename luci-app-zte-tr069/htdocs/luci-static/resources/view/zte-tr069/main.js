@@ -3,6 +3,7 @@
 'require form';
 'require uci';
 'require rpc';
+'require fs';
 'require ui';
 
 var callIfStatus = rpc.declare({
@@ -24,6 +25,15 @@ var callRcInit = rpc.declare({
 	params: [ 'name', 'action' ]
 });
 
+var PROBE_CMD = '/usr/sbin/zte-tr069-ctl';
+
+function callProbe() {
+	return fs.exec(PROBE_CMD, [ 'probe' ]).then(function(res) {
+		var raw = (res && typeof res.stdout === 'string') ? res.stdout.trim() : '';
+		return raw ? JSON.parse(raw) : {};
+	});
+}
+
 function serviceRunning(svc) {
 	if (!svc || !svc.instances)
 		return false;
@@ -33,13 +43,30 @@ function serviceRunning(svc) {
 	return false;
 }
 
+function hostFromUrl(url) {
+	if (!url)
+		return '';
+	var s = String(url).replace(/^[a-zA-Z]+:\/\//, '').replace(/^[^@]*@/, '');
+	return s.split(/[:/]/)[0] || '';
+}
+
+function btn(label, primary, click) {
+	return E('button', {
+		'class': primary ? 'btn primary' : 'btn',
+		'type': 'button',
+		'style': 'margin:4px 6px 4px 0;',
+		'click': click
+	}, label);
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('tr069'),
 			uci.load('easycwmp'),
 			callIfStatus().catch(function() { return {}; }),
-			callServiceList('easycwmpd').catch(function() { return {}; })
+			callServiceList('easycwmpd').catch(function() { return {}; }),
+			callProbe().catch(function() { return {}; })
 		]);
 	},
 
@@ -52,10 +79,116 @@ return view.extend({
 		});
 	},
 
+	buildProbeCard: function(p, container, map) {
+		var self = this;
+		var lease = p.lease || {};
+		var sug = p.suggest || {};
+		var vlans = Array.isArray(p.olt_vlans) ? p.olt_vlans : [];
+		var rows = [];
+
+		function kv(label, value) {
+			return E('tr', {}, [
+				E('td', { 'style': 'padding:3px 12px 3px 0;color:var(--text-color-secondary);white-space:nowrap;' }, label),
+				E('td', { 'style': 'padding:3px 0;word-break:break-all;' }, value || '-')
+			]);
+		}
+
+		rows.push(kv(_('PON 物理口'), p.pon_dev));
+		rows.push(kv(_('PON 出厂 MAC'), p.factory_mac));
+		rows.push(kv(_('OLT 下发 VLAN'),
+			vlans.length ? E('span', {}, [
+				vlans.join(', '),
+				' ',
+				E('span', { 'style': 'color:var(--text-color-secondary);' }, _('（点击右侧按钮可直接选用）'))
+			]) : _('未获取到（需 OLT 在线且 zte-ponctl datapath 有数据）')));
+		rows.push(kv(_('现有 IPTV VLAN'), p.iptv_vlan));
+		rows.push(kv(_('当前 TR069 租约'),
+			lease.ip ? _('IP %s / 网关 %s / DNS %s').format(lease.ip, lease.gateway || '-', lease.dns || '-') : _('未获取租约')));
+		rows.push(kv(_('DHCP Option 43'),
+			lease.acs_url ? E('a', { 'href': lease.acs_url, 'target': '_blank' }, lease.acs_url) :
+			(lease.opt43_text || _('未下发'))));
+		rows.push(kv(_('当前 ACS'), p.current_acs_url || p.current_acs_domain || _('未配置')));
+
+		var vlanBtns = vlans.map(function(v) {
+			return btn(_('选用 VLAN %s').format(v), false, function() {
+				uci.set('tr069', 'main', 'vlan_id', String(v));
+				uci.save().then(function() {
+					ui.addNotification(null, E('p', {}, _('已设 TR069 VLAN 为 %s，点“保存并应用”生效。').format(v)), 'info');
+					location.reload();
+				});
+			});
+		});
+
+		var adopt = function() {
+			var mac = sug.macaddr || p.factory_mac || '';
+			var acsUrl = lease.acs_url || sug.acs_url_from_dhcp || '';
+			var acsDomain = sug.acs_domain || hostFromUrl(acsUrl);
+			var changed = [];
+			if (sug.vlan_id)
+				changed.push('VLAN ' + sug.vlan_id);
+			if (mac)
+				changed.push('MAC ' + mac);
+			if (acsDomain)
+				changed.push('ACS ' + acsDomain);
+
+			ui.showModal(_('一键套用探测配置'), [
+				E('p', {}, _('将套用以下探测结果并立即应用 TR069 通道：')),
+				E('p', { 'style': 'font-weight:bold;' }, changed.length ? changed.join(' / ') : _('无可套用的新配置')),
+				E('p', { 'class': 'spacer' }, _('ACS 账号与密码无法从 OLT/DHCP 获取，请在 EasyCwmp 页面另行填写。应用会重载网络，可能导致短暂断连。')),
+				E('div', { 'class': 'right' }, [
+					btn(_('取消'), false, function() { ui.hideModal(); }),
+					btn(_('套用并应用'), true, function() {
+						ui.hideModal();
+						// Save form edits first, then overlay discovered values so
+						// stale form fields cannot overwrite the adopted settings.
+						map.save().then(function() {
+							if (sug.vlan_id)
+								uci.set('tr069', 'main', 'vlan_id', String(sug.vlan_id));
+							if (mac)
+								uci.set('tr069', 'main', 'macaddr', mac);
+							uci.set('tr069', 'main', 'enabled', '1');
+							if (acsDomain)
+								uci.set('tr069', 'main', 'acs_domain', acsDomain);
+							if (acsUrl)
+								uci.set('easycwmp', '@acs[0]', 'url', acsUrl);
+							return uci.save();
+						}).then(function() {
+							return self.handleApply();
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', {}, _('套用失败：%s').format(err)), 'danger');
+						});
+					})
+				])
+			]);
+		};
+
+		return E('fieldset', { 'class': 'cbi-section' }, [
+			E('legend', {}, _('配置探测与一键套用')),
+			E('div', { 'style': 'padding:4px 10px;' }, [
+				E('div', { 'style': 'color:var(--text-color-secondary);margin-bottom:8px;' },
+					_('从 ZWRT 的 PON 接口、OLT 数据面及 TR069 DHCP 租约中读取可用参数；不会修改系统，点按钮后才套用。')),
+				E('table', { 'style': 'width:100%;border-collapse:collapse;margin-bottom:8px;' }, rows),
+				E('div', {}, [
+					btn(_('刷新探测'), false, function() {
+						callProbe().then(function(np) {
+							var fresh = self.buildProbeCard(np, container, map);
+							container.replaceChild(fresh, container.firstChild);
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', {}, _('探测失败：%s').format(err)), 'danger');
+						});
+					}),
+					btn(_('一键套用探测配置'), true, adopt)
+				].concat(vlanBtns))
+			])
+		]);
+	},
+
 	render: function(data) {
 		var m, s, o;
 		var st = data[2] || {};
 		var running = serviceRunning(data[3]);
+		var probeData = data[4] || {};
+		var self = this;
 
 		m = new form.Map('tr069', _('TR069 管理通道'),
 			_('进程级隔离：easycwmpd 以专用 UID 运行，ip rule uidrange 把它发出的' +
@@ -127,7 +260,7 @@ return view.extend({
 
 		o = s.option(form.Value, 'acs_domain', _('ACS 域名'));
 		o.description = _('留空则从 easycwmp 的 ACS URL 自动提取一次。 hook 会用 TR069 通道的 DNS ' +
-			'把此域名解析成 IP 并写回 ACS URL，easycwmpd 直接用 IP 连接、零 DNS 查询，' +
+			'把此域名解析成 IP 写回 ACS URL，easycwmpd 直接用 IP 连接、零 DNS 查询，' +
 			'dnsmasq 和系统 DNS 完全不受影响。');
 		o.placeholder = _('自动检测');
 		o.datatype = 'hostname';
@@ -162,7 +295,10 @@ return view.extend({
 			]);
 		};
 
-		var self = this;
-		return m.render();
+		return m.render().then(function(mapNode) {
+			var container = E('div');
+			container.appendChild(self.buildProbeCard(probeData, container, m));
+			return E('div', {}, [ container, mapNode ]);
+		});
 	}
 });

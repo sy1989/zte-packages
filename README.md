@@ -90,10 +90,10 @@ luci-app-zte-tr069/
 ├── Makefile
 ├── root/etc/config/tr069                          # VLAN ID / 路由表 / UID / ACS 域名
 ├── root/etc/init.d/zte-tr069                      # 开机 apply
-├── root/etc/udhcpc.user.d/50-zte-tr069            # DHCP hook：uidrange 规则 + 独立表默认路由 + ACS 域名解析成 IP
+├── root/etc/udhcpc.user.d/50-zte-tr069            # DHCP hook：uidrange 规则 + 独立表默认路由 + ACS 域名解析成 IP + Option 43
 ├── root/etc/hotplug.d/iface/96-zte-tr069          # iface up/down 兜底（guard 路由 + rp_filter）
-├── root/usr/sbin/zte-tr069-ctl                    # 建 VLAN 子接口 + DHCP 接口 + 防火墙 + uidrange
-└── htdocs/luci-static/resources/view/zte-tr069/main.js
+├── root/usr/sbin/zte-tr069-ctl                    # 建 VLAN 子接口 + DHCP 接口 + 防火墙 + uidrange + probe 探测
+└── htdocs/luci-static/resources/view/zte-tr069/main.js  # 探测结果展示 + 一键套用
 ```
 
 **隔离原理**（三层，全都不依赖 netfilter/防火墙规则匹配进程）：
@@ -129,7 +129,7 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
    `openconnect` / `gnutls` / `easycwmp`，不指定就会抢先被选中）。
 4. 整目录替换 core 包 `package/libs/openssl`（feed 的同名包覆盖不了 core 包）。
 
-脚本末尾会打印 25 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
+脚本末尾会打印 26 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
 没有官方同名链接残留、七个包的版本钉死、三个关键补丁都在、双后端选项存在、
 easycwmp 默认 TR-098、进程隔离用户与脚本就位。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
@@ -160,6 +160,7 @@ TR-098，与之前 PonWrt 上的 apk 一致；要换 TR-181 在 `Configuration �
 LuCI 配置页：`LuCI` → `3. Applications` → `luci-app-easycwmp`，安装后出现在「服务 → EasyCwmp (TR-069)」。
 
 **TR069 专用通道（进程级隔离）**：`luci-app-zte-tr069` 装好后出现在「网络 → TR069 管理通道」。典型用法：
+0. 可选：页面顶部「配置探测与一键套用」会显示 PON 出厂 MAC、OLT 下发 VLAN（`zte-ponctl datapath`）、当前租约与 DHCP Option 43 下发的 ACS；点「一键套用探测配置」直接带入并应用（ACS 账号密码仍需手填）；
 1. 填 `TR069 VLAN ID`（电信常见 46，按当地实际），`上游物理接口` 保持 auto（自动检测 PON）；
 2. `ACS 域名` 留空自动从 easycwmp 的 URL 提取，hook 会用 TR069 DNS 解析成 IP 写回；
 3. 点「保存并应用」——脚本建 VLAN 子接口 + 独立路由表 + uidrange 规则，并重启 easycwmpd 以 UID 3000 运行。

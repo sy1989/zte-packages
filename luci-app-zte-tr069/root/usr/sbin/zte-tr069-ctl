@@ -138,6 +138,8 @@ apply() {
 	uci set network."$IFACE".classlessroute='1'
 	uci set network."$IFACE".ipv6='0'
 	uci set network."$IFACE".metric="$metric"
+	# Request DHCP Option 43 so ACS URL can be auto-discovered if the ISP sends it
+	uci add_list network."$IFACE".reqopts='43'
 
 	# --- firewall zone (isolated, no LAN forwarding) ---
 	# input=DROP: silently discard unsolicited inbound packets (no RST/ICMP
@@ -201,10 +203,118 @@ apply() {
 	log "TR069 channel applied: dev=$subif vlan=$vlan table=$tbl uid=$uid PROCESS-ISOLATED"
 }
 
+json_escape() {
+	local s="${1:-}"
+	s="$(printf '%s' "$s" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' -e 's/\r/ /g')"
+	printf '%s' "$s"
+}
+
+# Convert a hex string (DHCP Option 43 raw value from udhcpc) to printable ASCII.
+hex_ascii() {
+	local h="${1:-}" out="" pair dec
+	while [ -n "$h" ]; do
+		pair="${h%${h#??}}"
+		[ "${#pair}" -eq 2 ] || break
+		case "$pair" in *[!0-9a-fA-F]*) break ;; esac
+		h="${h#??}"
+		dec=$((0x$pair))
+		if [ "$dec" -ge 32 ] && [ "$dec" -le 126 ]; then
+			out="${out}$(printf "\\$(printf '%03o' "$dec")")"
+		else
+			out="${out} "
+		fi
+	done
+	printf '%s' "$out"
+}
+
+# Read-only discovery of configuration available on ZWRT (PON factory identity,
+# OLT-delivered VLANs, DHCP lease/Option 43, current ACS settings) for the LuCI
+# "detect & adopt" panel. Never modifies the system.
+probe() {
+	local pon_dev factory_mac cur_vlan cur_mac cur_domain cur_url cur_user
+	local periodic iptv_vlan dp v seen="" vlans="" lease_file
+	local ip gw dns dev opt43 opt43_text acs_opt43 suggest_vlan suggest_acs
+
+	pon_dev="$(resolve_wan_dev)"
+	factory_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
+	cur_vlan="$(uci_get tr069.main.vlan_id 46)"
+	cur_mac="$(uci_get tr069.main.macaddr)"
+	cur_domain="$(uci_get tr069.main.acs_domain)"
+	cur_url="$(uci_get easycwmp.@acs[0].url)"
+	cur_user="$(uci_get easycwmp.@acs[0].username)"
+	periodic="$(uci_get easycwmp.@acs[0].periodic_enable)"
+	iptv_vlan="$(uci_get zte_iptv.main.vlan_id)"
+
+	if [ -x /usr/sbin/zte-ponctl ]; then
+		dp="$(/usr/sbin/zte-ponctl datapath 2>/dev/null || true)"
+		for key in ani_vid vlan_id; do
+			for v in $(printf '%s' "$dp" | grep -o "\"$key\":[0-9]*" | cut -d: -f2); do
+				[ "$v" -gt 0 ] 2>/dev/null || continue
+				case " $seen " in *" $v "*) continue ;; esac
+				seen="${seen} $v"
+				vlans="${vlans:+${vlans},}${v}"
+			done
+		done
+	fi
+
+	lease_file="/var/run/zte-tr069/lease.env"
+	ip=""; gw=""; dns=""; dev=""; opt43=""
+	if [ -f "$lease_file" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+				ip) ip="$v" ;;
+				gateway) gw="$v" ;;
+				dns) dns="$v" ;;
+				device) dev="$v" ;;
+				opt43) opt43="$v" ;;
+			esac
+		done < "$lease_file"
+	fi
+
+	opt43_text=""
+	acs_opt43=""
+	if [ -n "$opt43" ]; then
+		case "$opt43" in
+			*[!0-9a-fA-F]*) opt43_text="$opt43" ;;
+			*) opt43_text="$(hex_ascii "$opt43")" ;;
+		esac
+		acs_opt43="$(printf '%s' "$opt43_text" | grep -oE 'https?://[^[:space:],;<>"]+' | head -1 || true)"
+	fi
+
+	# Never overwrite the user's VLAN choice; OLT VLANs are offered for selection.
+	suggest_vlan="$cur_vlan"
+	suggest_acs="$cur_domain"
+	if [ -z "$suggest_acs" ] && [ -n "$cur_url" ]; then
+		suggest_acs="$(printf '%s' "$cur_url" | sed -e 's#^[a-zA-Z]*://##' -e 's#^[^@]*@##' -e 's#[:/].*##')"
+	fi
+
+	printf '{\n'
+	printf '  "ok": true,\n'
+	printf '  "pon_dev": "%s",\n' "$(json_escape "$pon_dev")"
+	printf '  "factory_mac": "%s",\n' "$(json_escape "$factory_mac")"
+	printf '  "olt_vlans": [%s],\n' "$vlans"
+	printf '  "iptv_vlan": "%s",\n' "$(json_escape "$iptv_vlan")"
+	printf '  "current_vlan": "%s",\n' "$(json_escape "$cur_vlan")"
+	printf '  "current_mac": "%s",\n' "$(json_escape "$cur_mac")"
+	printf '  "current_acs_domain": "%s",\n' "$(json_escape "$cur_domain")"
+	printf '  "current_acs_url": "%s",\n' "$(json_escape "$cur_url")"
+	printf '  "current_acs_username": "%s",\n' "$(json_escape "$cur_user")"
+	printf '  "periodic_enable": "%s",\n' "$(json_escape "$periodic")"
+	printf '  "lease": {"ip": "%s", "gateway": "%s", "dns": "%s", "device": "%s", "opt43": "%s", "opt43_text": "%s", "acs_url": "%s"},\n' \
+		"$(json_escape "$ip")" "$(json_escape "$gw")" "$(json_escape "$dns")" \
+		"$(json_escape "$dev")" "$(json_escape "$opt43")" "$(json_escape "$opt43_text")" \
+		"$(json_escape "$acs_opt43")"
+	printf '  "suggest": {"vlan_id": "%s", "macaddr": "%s", "acs_domain": "%s", "acs_url_from_dhcp": "%s"}\n' \
+		"$(json_escape "$suggest_vlan")" "$(json_escape "$cur_mac")" \
+		"$(json_escape "$suggest_acs")" "$(json_escape "$acs_opt43")"
+	printf '}\n'
+}
+
 case "${1:-}" in
 	boot)   apply ;;
 	apply)  apply ;;
 	disable) disable ;;
-	*) echo "Usage: $0 {boot|apply|disable}" >&2; exit 1 ;;
+	probe)  probe ;;
+	*) echo "Usage: $0 {boot|apply|disable|probe}" >&2; exit 1 ;;
 esac
 exit 0

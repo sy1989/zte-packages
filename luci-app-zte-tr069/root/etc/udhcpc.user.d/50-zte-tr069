@@ -43,8 +43,8 @@ DEV="${interface:-}"
 GW="${router%% *}"
 [ -n "$GW" ] || GW="${gateway:-}"
 
-printf 'ip=%s\ngateway=%s\ndns=%s\ndevice=%s\n' \
-	"${ip:-}" "$GW" "${dns:-}" "$DEV" > "$STATE_DIR/lease.env"
+printf 'ip=%s\ngateway=%s\ndns=%s\ndevice=%s\nopt43=%s\n' \
+	"${ip:-}" "$GW" "${dns:-}" "$DEV" "${opt43:-}" > "$STATE_DIR/lease.env"
 
 # --- 1. private table: flush stale lease routes, then guard + new routes ---
 # Runs on every DHCP event (bound/renew/deconfig/leasefail), so an IP change
