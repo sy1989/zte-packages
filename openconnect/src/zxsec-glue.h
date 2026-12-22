@@ -47,4 +47,34 @@ int  zxsec_cstp_write(struct openconnect_info *vpninfo, void *buf, int len);
 int  zxsec_cstp_read_wait(struct openconnect_info *vpninfo, void *buf, int maxlen);
 int  zxsec_cstp_write_wait(struct openconnect_info *vpninfo, void *buf, int len);
 
+/*
+ * tun 写线程（多线程化数据面，默认开启；ZX_TUN_WRITER=0 关闭）。
+ * 主循环把 incoming_queue 里的解密后数据包交给独立线程 write(tun)，
+ * 让每包 ~15us 的内核注入开销与主线程的 recvmmsg/解密/sendmmsg 并行。
+ * 主线程在 tun_mainloop() 里 pump：移交待写包、把已写完的 pkt 回收到
+ * free_queue、把 rx 统计累加回 vpninfo->stats。写线程本身不碰 vpninfo
+ * 的队列和统计，避免与主循环竞争。
+ * 可选绑核：ZX_MAIN_CPU（主线程）、ZX_TUN_WRITER_CPU（写线程），
+ * 形如 "2" 或 "2,3"；默认不绑核。超出当前允许集合的 CPU 会被忽略。
+ */
+int  zx_tunwriter_enabled(void);
+int  zx_tunwriter_start(struct openconnect_info *vpninfo);
+void zx_tunwriter_stop(struct openconnect_info *vpninfo);
+void zx_tunwriter_pump(struct openconnect_info *vpninfo);
+int  zx_tunwriter_active(void);
+
+/* 数据面工作线程组（tun 写线程 + DTLS TX 线程）的启动/停止，主循环调用。 */
+void zx_dp_start(struct openconnect_info *vpninfo);
+void zx_dp_stop(struct openconnect_info *vpninfo);
+
+/*
+ * DTLS TX 线程：outgoing_queue 的 pack 的 seal+sendmmsg 挪到独立线程，
+ * 使用独立 zxsec_rl（dtls_tx_rl），与主线程 RX 解密并行。控制包仍走
+ * zxsec_dtls_write()，用 lock 保序。
+ * 默认按系统在线 CPU 数自适应：>2 核开启（4 核 133），<=2 核关闭
+ * （2 核上线程调度竞争抵消收益，只保留 tun 写线程）；可用
+ * ZX_TX_THREAD=1/0 强制开启/关闭。可选绑核 ZX_TX_THREAD_CPU，
+ * 超出当前允许集合的 CPU 会被忽略；4 核若绑核用 2,3，避开中断/softirq。
+ */
+
 #endif
