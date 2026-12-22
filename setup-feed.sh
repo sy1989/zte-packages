@@ -7,12 +7,16 @@
 # 或显式指定仓库路径：
 #   sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
 #
-# 做四件事（可重复执行，幂等）：
+# 做三件事（可重复执行，幂等）：
 #   1. 在 feeds.conf 顶部注册 src-link zte（已存在则改写路径，不重复添加）；
 #   2. 清掉已装的同名包符号链接（关键：install_src 见 installed 标志会直接跳过）；
 #   3. update + 用 -p zte 显式安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml / luci-app-zte-tr069；
-#   4. 整目录替换 core 包 package/libs/openssl（先 rm -rf 再 cp，避免嵌套成 openssl/openssl）。
 # 最后做 PASS/FAIL 验证：符号链接指向本仓库、版本/补丁/后端选项正确。
+#
+# 注意：本仓库不再收录 openssl。libopenssl 由主树 package/libs/openssl 提供
+# （wpad-openssl 等包强制依赖它）。openconnect 的 OpenSSL 后端需要 libssl 里的
+# 160/170 号 key hook 补丁，缺了它仍能编译运行，只是 ZXSEC 记录层不激活、
+# 静默退回原生 OpenSSL 路径。要恢复 OpenSSL 后端见 snapshot/openssl-backend 分支。
 
 set -e
 
@@ -22,7 +26,7 @@ ZTE_REPO=$(cd "$(dirname "$0")" && pwd)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 [ -f ./scripts/feeds ] || fail "请在 SDK 根目录执行（当前目录没有 scripts/feeds）"
-for d in openssl openconnect gnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069; do
+for d in openconnect gnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069; do
 	[ -d "$ZTE_REPO/$d" ] || fail "$ZTE_REPO 不是完整的 zte-packages（缺 $d/）"
 done
 
@@ -38,7 +42,7 @@ if grep -q '^src-link zte ' "$CONF"; then
 else
 	sed -i "1i src-link zte $ZTE_REPO" "$CONF"
 fi
-echo "[1/4] feeds.conf 首行: $(head -1 "$CONF")"
+echo "[1/3] feeds.conf 首行: $(head -1 "$CONF")"
 
 # ---- 2. 清掉已装的同名包 ----
 # installed 标志为 1 时 install_src() 直接 return，必须先卸载再装。
@@ -49,7 +53,7 @@ rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnut
 # 删掉强制 prepare-tmpinfo 重新生成。
 rm -f tmp/info/.packageinfo-openconnect tmp/info/.packageinfo-gnutls tmp/info/.packageinfo-easycwmp tmp/info/.packageinfo-luci-app-easycwmp tmp/info/.packageinfo-libmicroxml tmp/info/.packageinfo-luci-app-zte-tr069 2>/dev/null || true
 [ -d tmp/info ] && make prepare-tmpinfo OPENWRT_BUILD= >/dev/null 2>&1 || true
-echo "[2/4] 已清除同名包旧链接与过时元数据"
+echo "[2/3] 已清除同名包旧链接与过时元数据"
 
 # ---- 3. 更新并从 zte 显式安装 ----
 ./scripts/feeds update zte
@@ -59,15 +63,7 @@ echo "[2/4] 已清除同名包旧链接与过时元数据"
 ./scripts/feeds install -p zte luci-app-easycwmp
 ./scripts/feeds install -p zte libmicroxml
 ./scripts/feeds install -p zte luci-app-zte-tr069
-echo "[3/4] 已从 zte feed 安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml / luci-app-zte-tr069"
-
-# ---- 4. 替换 core openssl ----
-# openssl 是 core 包，feed 里的同名包不会覆盖它。整目录替换：
-# 先 rm -rf 再 cp -a "$ZTE_REPO/openssl/." 到目标，避免嵌套成 openssl/openssl。
-rm -rf package/libs/openssl
-mkdir -p package/libs/openssl
-cp -a "$ZTE_REPO/openssl/." package/libs/openssl/
-echo "[4/4] 已替换 package/libs/openssl"
+echo "[3/3] 已从 zte feed 安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml / luci-app-zte-tr069"
 
 # ---- 验证 ----
 echo
@@ -111,8 +107,6 @@ check "openconnect 版本 9.12" \
 	"grep -q '^PKG_VERSION:=9.12' package/feeds/zte/openconnect/Makefile"
 check "gnutls 版本 3.8.10" \
 	"grep -q '^PKG_VERSION:=3.8.10' package/feeds/zte/gnutls/Makefile"
-check "openssl 版本 3.5.7" \
-	"grep -q '^PKG_VERSION:=3.5.7' package/libs/openssl/Makefile"
 check "easycwmp 版本 1.8.6" \
 	"grep -q '^PKG_VERSION:=1.8.6' package/feeds/zte/easycwmp/Makefile"
 check "easycwmp 默认 TR-098" \
@@ -149,10 +143,6 @@ check "TR069 厂商私有参数发送/接收" \
 	"[ -f package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/vendor-params.json ] && grep -q 'X_CT-COM_UserInfo' package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/vendor-params.json && grep -q 'X_FH_ConnectionRequestPort' package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/vendor-params.json && grep -q 'vendor-params.json' package/feeds/zte/luci-app-zte-tr069/Makefile && grep -q 'vendor_catalog' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q 'buildVendorCard' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js && grep -q 'entry_execute_method_root_vendor' package/feeds/zte/easycwmp/files/zte-vendor && grep -q 'vendor_param' package/feeds/zte/easycwmp/files/zte-vendor && grep -q '\"--vendor\"' package/feeds/zte/easycwmp/files/zte-tr069-apply.c && grep -q 'zte-vendor' package/feeds/zte/easycwmp/Makefile && grep -q 'X_CT-COM' package/feeds/zte/easycwmp/files/easycwmp-wrapper"
 
 # 关键补丁都在
-check "openssl keyhook 补丁" \
-	"[ -f package/libs/openssl/patches/160-zxsec-tls12-keyhook.patch ]"
-check "openssl TLS1.3 keyhook 补丁" \
-	"[ -f package/libs/openssl/patches/170-zxsec-tls13-keyhook.patch ]"
 check "gnutls keyhook 补丁" \
 	"[ -f package/feeds/zte/gnutls/patches/100-zxsec-key-hook.patch ]"
 check "gnutls TLS1.3 keyhook 补丁" \
@@ -160,9 +150,10 @@ check "gnutls TLS1.3 keyhook 补丁" \
 check "openconnect GnuTLS 补丁" \
 	"[ -f package/feeds/zte/openconnect/patches/140-gnutls-record-layer.patch ]"
 
-# 后端选项（Config.in 必须提供 GnuTLS / OpenSSL 两个选择）
-check "openconnect 双后端选项" \
-	"grep -q 'OPENCONNECT_GNUTLS' package/feeds/zte/openconnect/Config.in && grep -q 'OPENCONNECT_OPENSSL' package/feeds/zte/openconnect/Config.in"
+# 默认后端必须是 GnuTLS：本仓库已不再提供带 key hook 的 libssl，
+# 选 OPENCONNECT_OPENSSL 能编译能跑，但 ZXSEC 记录层不激活。
+check "openconnect 默认后端为 GnuTLS" \
+	"grep -A2 'prompt \"TLS backend\"' package/feeds/zte/openconnect/Config.in | grep -q 'default OPENCONNECT_GNUTLS'"
 
 # ---- Advisory（只提示，不改变 rc / PASS / FAIL） ----
 echo
@@ -186,6 +177,13 @@ if command -v zx-sec-ctl >/dev/null 2>&1 && [ -e /dev/zx279133-sec ]; then
 	zx-sec-ctl selftest || true
 else
 	echo "  INFO  跳过设备 KAT（构建主机无 /dev/zx279133-sec）"
+fi
+
+# 选了 OpenSSL 后端但没有 key hook 的 libssl -> 能编能跑，只是没加速。
+if grep -q '^CONFIG_OPENCONNECT_OPENSSL=y' .config 2>/dev/null; then
+	echo "  WARN  已选 OPENCONNECT_OPENSSL，但本仓库不再提供带 160/170 号"
+	echo "        key hook 的 libssl；记录层不会激活，CSTP/DTLS 走原生 OpenSSL。"
+	echo "        需要该后端请切到 snapshot/openssl-backend 分支。"
 fi
 
 echo

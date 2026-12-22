@@ -55,6 +55,15 @@ enum zx_sec_alg {
 
 /* Optional per-op flags in struct zx_sec_op.flags */
 #define ZX_SEC_OP_F_SEP_DST	(1U << 0) /* write output to dst_off instead of in-place data_off */
+/*
+ * data_off / dst_off become byte offsets from op->user_ptr instead of arena
+ * offsets, and the driver pins + DMA-maps that user buffer so the engine
+ * reads and writes it in place.  aad_off keeps its arena meaning: the AAD is
+ * always staged into the per-slot context, never DMA'd from user memory.
+ * Only AES-GCM is accepted on this path; anything else returns -EOPNOTSUPP
+ * so the caller can fall back to the arena path.
+ */
+#define ZX_SEC_OP_F_USER_PTR	(1U << 1)
 
 /**
  * struct zx_sec_info - BTTL SEC userspace queue capabilities & WC arena geometry
@@ -127,7 +136,9 @@ struct zx_sec_sess_req {
  * @status:      out: per-op completion code (0 = OK, -EBADMSG = auth fail, <0 err)
  * @iv:          in: 12B GCM nonce in iv[0..11], or 16B RFC3610 CCM / CTR / CBC IV
  * @user_cookie: in: opaque caller cookie preserved untouched across completion
- * @reserved:    must be 0
+ * @user_ptr:    in: base user virtual address when ZX_SEC_OP_F_USER_PTR is
+ *                   set (data_off/dst_off are relative to it)
+ * @reserved:    must be 0 when ZX_SEC_OP_F_USER_PTR is clear
  */
 struct zx_sec_op {
 	__u32 sess_id;
@@ -142,7 +153,10 @@ struct zx_sec_op {
 	__s32 status;
 	__u8  iv[16];
 	__u64 user_cookie;
-	__u64 reserved;
+	union {
+		__u64 user_ptr;	/* in: user VA base when ZX_SEC_OP_F_USER_PTR */
+		__u64 reserved;	/* must be 0 otherwise */
+	};
 };
 
 /**
@@ -167,5 +181,14 @@ struct zx_sec_batch {
 #define ZX_SEC_IOC_ALLOC_SESS	_IOWR(ZX_SEC_IOC_MAGIC, 0x03, struct zx_sec_sess_req)
 #define ZX_SEC_IOC_FREE_SESS	_IOW(ZX_SEC_IOC_MAGIC, 0x04, __u32)
 #define ZX_SEC_IOC_SUBMIT_BATCH	_IOWR(ZX_SEC_IOC_MAGIC, 0x05, struct zx_sec_batch)
+
+/*
+ * Capability probe.  A driver built before ZX_SEC_OP_F_USER_PTR existed has
+ * no case for this command and falls through to its default branch, which
+ * returns -ENOTTY.  Userspace treats that as "not supported" and stays on the
+ * arena path, so one binary runs on both kernel generations.
+ */
+#define ZX_SEC_CAP_USER_PTR	(1ULL << 0)	/* ZX_SEC_OP_F_USER_PTR honoured */
+#define ZX_SEC_IOC_QUERY_CAPS	_IOR(ZX_SEC_IOC_MAGIC, 0x07, __u64)
 
 #endif /* _UAPI_LINUX_ZX279133_SEC_H */

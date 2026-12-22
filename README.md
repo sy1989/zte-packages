@@ -1,38 +1,31 @@
 # zte-packages
 
-ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按 feed 的方式组织，四个包都在仓库根目录：
+ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按 feed 的方式组织，都在仓库根目录：
 
 | 目录 | 包 | 说明 |
 |---|---|---|
-| `openssl/` | `libopenssl`（core 包） | OpenSSL 3.5.7，额外带两个 TLS 密钥回调钩子（弱符号，不影响未链接回调的程序）：160 号暴露 TLS1.2/DTLS1.2 密钥，170 号暴露 TLS1.3 application traffic key + 12B static IV。 |
-| `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
+| `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次，可配到 64），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
 | `gnutls/` | `libgnutls` | GnuTLS 3.8.10，带 `_gnutls_set_keys()`（TLS1.2/DTLS1.2）与 `_tls13_set_keys()`（TLS1.3）两个密钥钩子和记录序号导出补丁；openconnect 的 GnuTLS 后端靠它把 DTLS/CSTP 记录交给 ZXSEC。 |
-| `luci-app-openconnect/` | `luci-app-openconnect` | LuCI 状态页：连接状态、ZXSEC 遥测、日志，以及每接口多服务器切换；安装后不自动创建接口，用法见该目录 `README.md`。 |
+| `luci-app-openconnect/` | `luci-app-openconnect` | 可选 UI。提供状态页（连接状态、ZXSEC 硬件遥测、日志）和 `luci.openconnect` 这个 rpcd 后端（status / logs / action / 证书读写），以及每接口多服务器切换与端口/用户组等附加属性（存 `/etc/config/openconnect-ui`，安装后不自动创建接口，用法见该目录 `README.md`）。**netifd 协议配置界面来自官方 `luci-proto-openconnect`**，本包不再自带 `protocol/openconnect.js`——两者曾各带一份同名文件，apk 不允许两个包拥有同一路径，安装直接失败。 |
 | `easycwmp/` | `easycwmp` | TR-069 (CWMP) 客户端 1.8.6，默认 TR-098 数据模型、Connection Request 默认端口 58000（对齐中兴原厂）；源码从官方 tarball 下载。init 脚本经 `files/` 覆盖，让 easycwmpd 以专用 UID 3000 运行，供进程级网络隔离。 |
 | `luci-app-easycwmp/` | `luci-app-easycwmp` | LuCI 页面「服务 → EasyCwmp (TR-069)」：ACS 地址/账号、周期上报、设备信息、服务状态与启停；依赖 `easycwmp`。 |
 | `libmicroxml/` | `libmicroxml` | easycwmp 依赖的小型 XML 库（pivasoftware/microxml，锁 2015-03-18 commit）。官方 `libmicroxml.tar.gz` feed 已下线，本包从 GitHub 定点拉取补上。 |
 | `luci-app-zte-tr069/` | `luci-app-zte-tr069` | TR069 专用管理通道（进程级隔离）：建 VLAN 子接口 + 独立路由表，`ip rule uidrange` 把 easycwmpd 的全部流量锁进 VLAN；ACS 域名用 TR069 DNS 解析成 IP 后写回，零 DNS 查询、不碰 dnsmasq。内置含原厂默认账号密码的运营商/省份预设表。LuCI「网络 → TR069 管理通道」。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
-
-> 版本是**故意钉死**的：补丁都针对 openssl 3.5.7 / openconnect 9.12 / gnutls 3.8.10 生成；OpenSSL 与 GnuTLS 两条路径都已完成交叉编译和实机 A/B 验证。升级版本需要重新生成补丁（见文末）。
 >
-> 仓库历史按两段组织：**第一个 commit 是三个上游包的原始文件**（openssl 3.5.9 / openconnect 9.21 / gnutls 3.8.10），**第二个 commit 才是本项目的改动**（版本钉到 3.5.7 / 9.12、openconnect 的 ZXSEC 补丁与新增源码、后端选择）。看 `git diff HEAD~1` 就是全部 delta。
+> **本仓库不再收录 openssl。** 早期版本曾整目录替换 core 包 `package/libs/openssl`（3.5.7 + 160/170 号 key hook），代价是把整个固件的 `libopenssl` 钉在旧版本——`wpad-openssl` 强制依赖它，`curl` / `python3` / `libustream` 都跟着走。现在 `libopenssl` 回到主树，版本随 OpenWrt 上游走。带 key hook 的 OpenSSL 后端完整保留在 `snapshot/openssl-backend` 分支（含 tag `snapshot-openssl-backend`）。
+>
+> 版本是**故意钉死**的：补丁都针对 openconnect 9.12 / gnutls 3.8.10 生成；GnuTLS 路径已完成交叉编译和实机 A/B 验证。升级版本需要重新生成补丁（见文末）。
+>
+> 仓库历史按两段组织：**第一个 commit 是上游包的原始文件**（openconnect 9.21 / gnutls 3.8.10），**第二个 commit 才是本项目的改动**（版本钉到 9.12、openconnect 的 ZXSEC 补丁与新增源码、后端选择）。看 `git diff HEAD~1` 就是全部 delta。
 
 ## 目录结构
 
 ```
-openssl/
-├── Makefile
-├── Config.in
-├── files/                 # openssl.cnf 片段、init 脚本（上游）
-└── patches/
-    ├── 010..510           # 上游 OpenWrt 补丁（未改动）
-    └── 160-zxsec-tls12-keyhook.patch   # 本项目新增
-
 openconnect/
 ├── Makefile
-├── Config.in              # TLS 后端选择（两个后端都带 ZXSEC 记录层）
+├── Config.in              # TLS 后端选择（默认 GnuTLS；OpenSSL 分支需外部 key hook）
 ├── files/                 # netifd proto 脚本、wrapper（上游）
 ├── patches/
 │   ├── 100-add-zxsec-dtls-flag.patch     # openconnect-internal.h: zxsec_dtls_active
@@ -53,6 +46,15 @@ gnutls/
     ├── 010..030            # 上游 OpenWrt 补丁（未改动）
     ├── 100-zxsec-key-hook.patch  # 本项目新增：导出 TLS1.2 密钥与记录序号
     └── 110-zxsec-tls13-keyhook.patch  # 本项目新增：导出 TLS1.3 application key + 12B IV
+
+luci-app-openconnect/
+├── Makefile               # DEPENDS 含 +luci-proto-openconnect（协议 UI 由它提供）
+├── htdocs/luci-static/resources/view/openconnect/overview.js   # 状态页 + 快捷配置
+└── root/
+    ├── etc/config/openconnect-ui          # conffile
+    ├── etc/uci-defaults/99-openconnect-defaults
+    ├── usr/libexec/rpcd/luci.openconnect   # status / logs / action / 证书读写
+    └── usr/share/{luci/menu.d,rpcd/acl.d}/luci-app-openconnect.json
 ```
 
 七个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
@@ -134,7 +136,7 @@ sh /path/to/zte-packages/setup-feed.sh
 sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
 ```
 
-脚本做四件事，可重复执行（幂等）：
+脚本做三件事，可重复执行（幂等）：
 
 1. 在 `feeds.conf` **顶部**写 `src-link zte <仓库路径>`（已存在则改写，不重复追加）。
 2. 清掉已装的 `openconnect` / `gnutls` / `easycwmp` 符号链接——这步很关键：`scripts/feeds` 的
@@ -142,12 +144,12 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
    继续使用官方 feed 的包。
 3. `./scripts/feeds update zte` + `./scripts/feeds install -p zte openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069`，
    用 `-p zte` 强制从本仓库选包（官方 `packages` feed 里也有同名的
-   `openconnect` / `gnutls` / `easycwmp`，不指定就会抢先被选中）。
-4. 整目录替换 core 包 `package/libs/openssl`（feed 的同名包覆盖不了 core 包）。
+3. `./scripts/feeds update zte` + `./scripts/feeds install -p zte openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069`，
+   用 `-p zte` 强制从本仓库选包（官方 `packages` feed 里也有同名的 openconnect / gnutls / easycwmp，不指定就会抢先被选中）。
 
-脚本末尾会打印 36 项 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
-没有官方同名链接残留、七个包的版本钉死、三个关键补丁都在、双后端选项存在、
-easycwmp 默认 TR-098 与 58000 端口、进程隔离用户与脚本、含原厂默认凭据的省份预设表、受限 setuid helper（含可选的 CR 端口自动配置）、厂商私有参数发送/接收目录就位。
+脚本末尾会打印 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
+没有官方同名链接残留、各包的版本钉死、关键补丁都在、默认后端是 GnuTLS。
+**有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
 
 ### 2. 手动接入（等价步骤）
@@ -198,35 +200,21 @@ ps | grep easycwmpd              # 进程用户应为 easycwmp（UID 3000）
 | 选项 | 说明 |
 |---|---|
 | `GnuTLS + ZXSEC record layer (default)`（默认） | DTLS 与 CSTP/TCP 都走批量记录层。依赖本仓库 `gnutls/`（带密钥钩子）和 `libtasn1`。运行时 `ZXSEC_DISABLE=1` 可回退到原生 GnuTLS 数据面。 |
-| `OpenSSL + ZXSEC record layer` | 同样的批量记录层，密钥来自本仓库 `openssl/` 的 TLS1.2/TLS1.3 key hook（160/170 号补丁）。 |
+| `OpenSSL + ZXSEC record layer` | 同样的批量记录层，但需要 libssl 里的 160/170 号 key hook。本仓库已不提供该 libssl，**选它仍能编译运行，只是记录层不激活**（`ZXSEC: keys not captured by keyhook`），CSTP/DTLS 走原生 OpenSSL。要真正启用见 `snapshot/openssl-backend` 分支。 |
 
-两个后端默认都启用硬件加速；切换后端仍会触发重新编译（`PKG_CONFIG_DEPENDS`）。
-两个后端是同一个包的两个构建分支，切后端会触发重新编译（`PKG_CONFIG_DEPENDS`），但**不会**自动清 build_dir，切换后建议 `make package/openconnect/clean` 一次。
+后端选择仍是同一个包的两个构建分支，切换会触发重新编译（`PKG_CONFIG_DEPENDS`），但**不会**自动清 build_dir，切换后建议 `make package/openconnect/clean` 一次。
 
-### 3. openssl（core 包，必须替换而不是装 feed）
-
-OpenSSL 是 OpenWrt 的 **core 包**，feed 里的同名包不会覆盖它。要带上密钥钩子，必须整目录替换构建树里的那份：
+### 3. 编译
 
 ```sh
-rm -rf package/libs/openssl
-mkdir -p package/libs/openssl
-cp -a /path/to/zte-packages/openssl/. package/libs/openssl/
-```
-
-注意结尾的 `/.`：写成 `cp -a .../openssl package/libs/openssl` 在目标目录已存在时会嵌套成 `package/libs/openssl/openssl`，补丁根本不生效。也别只复制单个 patch 了事——本仓库的 openssl 版本钉在 3.5.7，和官方 3.5.9 的补丁集不同。
-
-替换后建议 `make package/libs/openssl/clean` 再编译，确保 libssl 真的重建。
-
-### 4. 编译
-
-```sh
-make package/libs/openssl/compile V=s
 make package/openconnect/compile V=s
 make package/easycwmp/compile V=s
 make package/luci-app-easycwmp/compile V=s
 ```
 
-### 5. 确认没拉错包
+`libgnutls` 会作为依赖自动编。`libopenssl` 用主树那份即可，不需要为本仓库单独处理。
+
+### 4. 确认没拉错包
 
 接入后、编译前先看链接指向（脚本已经自动验过，手工接入时自己核对）：
 
@@ -238,15 +226,15 @@ readlink -f package/feeds/zte/luci-app-easycwmp  # 应指向 <仓库>/luci-app-e
 ls  package/feeds/packages/openconnect      # 应不存在（报错才对）
 ls  package/feeds/packages/easycwmp         # 应不存在（报错才对）
 grep PKG_VERSION package/feeds/zte/openconnect/Makefile   # :=9.12
-grep PKG_VERSION package/libs/openssl/Makefile            # :=3.5.7
-grep PKG_VERSION package/feeds/zte/easycwmp/Makefile      # :=1.8.6
+grep PKG_VERSION package/feeds/zte/gnutls/Makefile        # :=3.8.10
+grep PKG_VERSION package/libs/openssl/Makefile            # 应为主树版本，不再是 3.5.7
 grep PKG_VERSION package/feeds/zte/luci-app-easycwmp/Makefile  # :=1.0.0
 ```
 
 编译后从日志确认用的是我们的源码和补丁：
 
 ```sh
-grep -E 'openconnect-9\.12|gnutls-3\.8\.10|openssl-3\.5\.7' build_dir/.../config.log
+grep -E 'openconnect-9\.12|gnutls-3\.8\.10' build_dir/.../config.log
 # 编译输出里应能看到 100-add-zxsec-dtls-flag / 140-gnutls-record-layer 等 patch 被应用
 ```
 
@@ -259,7 +247,7 @@ ZXSEC: DTLS batch record layer ENABLED (AES-128-GCM)
 
 若只看到 `keys not captured by keyhook ... batching disabled`，说明库不是本仓库打了钩子的版本（混用了 stock `libssl`/`libgnutls`），此时会安全回退原生数据面——回到第 1 步用脚本重新接入。
 
-### 6. UAPI 头来源（与 ZWRT 同步）
+### 5. UAPI 头来源（与 ZWRT 同步）
 
 `openconnect/src/zx279133_sec.h` 是从 ZWRT 的
 `package/zte/zx-sec-ctl/src/zx279133_sec.h` **原样复制**的正式 UAPI 头；
@@ -271,7 +259,7 @@ ZXSEC: DTLS batch record layer ENABLED (AES-128-GCM)
 `/dev/zx279133-sec` 且能找到 `zx-sec-ctl`，会顺手打印 `info` / `selftest`。
 同步方法：从 ZWRT 重新复制 `zx279133_sec.h` 覆盖本仓库同名文件即可。
 
-### 7. ARENA_OPS（免拷贝提交）
+### 6. ARENA_OPS（免拷贝提交）
 
 批量提交默认使用 ZWRT 内核的 `ZX_SEC_BATCH_F_ARENA_OPS`：**ops 数组直接放在
 mmap 的 WC arena 尾部**，ioctl 传 arena 内字节偏移，省掉每次
@@ -290,7 +278,7 @@ ARENA_OPS 回退后该槽自动恢复满 payload。
   表示已启用，`ops_off=0` 表示走普通路径；`cap=` 是该槽收紧后的 payload 上限。
 - `ZXREC_SUBMIT_ONE=1` 的逐条模式与该 flag 互斥，自动走普通路径。
 
-### 8. 收包批量与栈占用
+### 7. 收包批量与栈占用
 
 - DTLS `recvmmsg` 一次收 16 个数据报（原为 6），与 16 条批量上限匹配；
   一批展开超过 16 条记录时，未解完的数据报留到下一轮，不会丢包。
@@ -301,7 +289,7 @@ ARENA_OPS 回退后该槽自动恢复满 payload。
 - 单包写（DPD/keepalive）的 1700B 栈缓冲改为复用 `g_zx.tx_outbuf`；
   单包写与批量写都在主循环串行调用，不会重入。
 
-### 9. NPU 忙退避与批量完整性
+### 8. NPU 忙退避与批量完整性
 
 NPU 被其他用途占用时驱动返回 `EBUSY`（inflight 满 / slot 用尽 / reset 锁
 竞争），这几种都发生在整批下发之前，没有部分提交。之前它和普通 ioctl 错误
@@ -319,36 +307,28 @@ NPU 被其他用途占用时驱动返回 `EBUSY`（inflight 满 / slot 用尽 / 
 
 ## 补丁做了什么
 
-### openssl：一个弱符号钩子
+### OpenSSL 后端（已移出本仓库）
 
-`ssl/t1_enc.c` 的 `tls1_change_cipher_state()` 末尾、`ssl_set_new_record_layer()` 之前插入：
+早先 `zte-packages/openssl` 是 core 包 `package/libs/openssl` 的整目录副本（3.5.7），
+额外带两个弱符号钩子：
 
-```c
-extern void oc_zxsec_on_keys(SSL *, int is_dtls, int is_write, uint16_t epoch,
-                             const unsigned char *key, size_t key_len,
-                             const unsigned char *iv, size_t iv_len)
-        __attribute__((weak));
-```
+- `160-zxsec-tls12-keyhook.patch`：`ssl/t1_enc.c` 的 `tls1_change_cipher_state()`
+  末尾、`ssl_set_new_record_layer()` 之前，仅在 TLS≤1.2 且 `EVP_CIPH_GCM_MODE` 时
+  把 key/IV 交给 `oc_zxsec_on_keys()`；
+- `170-zxsec-tls13-keyhook.patch`：`ssl/tls13_enc.c` 的 `tls13_change_cipher_state()`
+  末尾，只在 application 保护级别且 GCM 时把 key + 12B static IV 交给
+  `oc_zxsec_on_keys13()`。
 
-- 仅 TLS≤1.2 且 `EVP_CIPH_GCM_MODE` 时触发；TLS1.3 走 `tls13_change_cipher_state()`，由 170 号补丁另行挂钩。
-- 没链接回调时行为与官方 OpenSSL 完全一致。
+两个钩子都是 `__attribute__((weak))` 声明，没链接回调时行为与官方 OpenSSL 一致。
+**但代价是整目录分叉**：`libopenssl` 被 `wpad-openssl` 强制拉进固件，`curl` /
+`python3` / `libustream` 全都跟着钉在 3.5.7，落后主树的安全修复；而且钩子点落在
+`SSL_CONNECTION_GET_SSL`、`dtls1_get_epoch` 这些**内部宏**上，OpenSSL 每次小版本
+变动都要重新 rebase。因此默认构建路径改为只走 GnuTLS。
 
-### openssl：TLS1.3 密钥钩子（170 号补丁）
-
-`ssl/tls13_enc.c` 的 `tls13_change_cipher_state()` 末尾、`ssl_set_new_record_layer()`
-之前插入，只在 **application 保护级别**（`(which & (SSL3_CC_EARLY|SSL3_CC_HANDSHAKE)) == 0`）
-且 GCM 时触发，把 key + 12B static IV 交给弱符号回调：
-
-```c
-extern void oc_zxsec_on_keys13(SSL *, int is_write,
-                               const unsigned char *key, size_t key_len,
-                               const unsigned char *iv, size_t iv_len)
-        __attribute__((weak));
-```
-
-- handshake/early traffic key 不经过回调（接管点在握手完成之后，用不到它们）；
-- KeyUpdate 换 key 走 `tls13_update_key()`，同样不经过回调——记录层读方向遇到
-  inner handshake 记录会断线重连，所以收不到 rekey 也不会错乱。
+需要 OpenSSL 后端时切到 `snapshot/openssl-backend` 分支（tag 同名），
+`openconnect` 侧的 `120` / `150` 号补丁与 `zxsec-glue.c` 里的 `#ifdef
+OPENCONNECT_OPENSSL` 分支在主分支仍然完整保留，恢复时只需把 `openssl/` 目录和
+`setup-feed.sh` 的第 4 步带回来。
 
 ### openconnect：接管 DTLS 数据面
 
@@ -431,7 +411,8 @@ application_data 记录因 nonce/AAD 里的 seq 不匹配被丢弃。
 `oc_zxsec_gnutls_on_keys` 与 `oc_zxsec_gnutls_get_seq`，产物 `openconnect` 中
 `zxsec_*` 与两个钩子都是 `T` 全局符号，解释器为 `/lib/ld-musl-aarch64.so.1`。
 `TARGET_LDFLAGS += -Wl,--export-dynamic` 保证动态 `libgnutls.so` 能解析到主程序的钩子。
-同一套源码切到 OpenSSL 后端也重新编译通过，产物只含 `oc_zxsec_on_keys`，不含 GnuTLS 钩子。
+（历史上同一套源码切到 OpenSSL 后端也编译通过过，产物只含 `oc_zxsec_on_keys`；
+该路径现已移到 `snapshot/openssl-backend` 分支。）
 
 **设备实测（SG350H / GnuTLS 3.8.10 / 30 Mbps 定速）**：同一个二进制用 `ZXSEC_DISABLE=1` 做基线。
 
@@ -479,9 +460,34 @@ ZXSEC_DISABLE=1 openconnect ...
 
 设置后 CSTP/DTLS 都不会打印 `batch record layer ENABLED`，`pd1_hw_fifo.enq` 不增长；这条已实机确认。
 
+### 先量化：zxsec-arena-bench
+
+继续优化拷贝之前，先用 `openconnect/tests/zxsec-arena-bench.c` 把三个数测出来。
+它不进包，只是源码，用 SDK 的交叉编译器单独构建：
+
+```sh
+$CC -O2 -Wall -Wextra -std=gnu99 -Iopenconnect/src \
+    -o zxsec-arena-bench openconnect/tests/zxsec-arena-bench.c
+scp zxsec-arena-bench root@<router>:/tmp/ && ssh root@<router> /tmp/zxsec-arena-bench
+```
+
+输出四段：
+
+1. **拷贝代价**：同样长度、同样偏移，`memcpy` 从 arena（`dma_alloc_wc` 的
+   Normal-NC 映射）读 vs 从普通内存读，给出 ns、MB/s 和倍数。**这一段的倍数
+   是判断“要不要改驱动做 cached arena”的唯一依据**——如果 arena 只慢 10%~20%，
+   后面所有拷贝相关的优化都不值得做。
+2. **单条记录加解密**：1400B AES-128-GCM，16 条一批，摊销到每条。
+3. **每批固定开销**：同一批但 payload 只有 16B，几乎只剩 ioctl + 描述符。
+4. **逐条提交**：`count=1` 的对照，用来看批处理到底省了多少。
+
+决策规则：把 (2)+(3) 与 (1) 的 1400B 那一行比。若一条记录的解密 + 摊销
+ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩余 CPU 根本不在拷贝上，
+应转去做 kTLS（CSTP）或抬 MTU，而不是继续抠 `memcpy`。
+
 ## 已知限制
 
-- ZXSEC 批量记录层在 **OpenSSL 与 GnuTLS 两个后端**都生效；GnuTLS 分支依赖本仓库打了密钥钩子的 `libgnutls`。
+- ZXSEC 批量记录层在 **OpenSSL 与 GnuTLS 两个后端**都有实现；默认构建走 GnuTLS，依赖本仓库打了密钥钩子的 `libgnutls`。OpenSSL 后端需要 `snapshot/openssl-backend` 分支里的带钩子 libssl。
 - DTLS 只接管 **DTLS1.2 的 AES-GCM**；CSTP 接管 **TLS1.2 与 TLS1.3 的 AES-GCM**（TLS1.3 见下节）。AES-CBC 套件仍走原生 TLS 库。
 - TLS1.3 特有限制：nonce 是 XOR 派生、AAD 只有记录头、真实类型在密文内部，这些已由记录层的 1.3 分支处理；但 **KeyUpdate / post-handshake auth 不支持**——读方向解出 inner handshake 记录（0x16）会按连接错误断线重连，ocserv 默认不会主动发 KeyUpdate，长连接下基本不触发。
 - CSTP 写方向受服务端限制：一条 TLS 记录只能装一个 CSTP 帧，所以批量体现为“多条记录
@@ -497,19 +503,157 @@ ZXSEC_DISABLE=1 openconnect ...
 
 1. 先分清两种「更新」：只改本项目逻辑 → 动对应包的 `PKG_RELEASE`，不动 `PKG_VERSION`；
    升级上游源码 → 走完整流程。
-2. 换官方基线（openssl 取 `openwrt/openwrt` 的 `package/libs/openssl`，另两个取
-   `openwrt/packages` 的 `net/openconnect`、`libs/gnutls`），整目录替换后先提交为
-   「官方基线」commit；
+2. 换官方基线（openconnect 取 `openwrt/packages` 的 `net/openconnect`，gnutls 取
+   `libs/gnutls`），整目录替换后先提交为「官方基线」commit；
 3. 改 `PKG_VERSION` / `PKG_HASH`，同步 `setup-feed.sh` 里的版本检查和 README 的版本描述；
-4. 按新源码重放 **10 个本项目补丁**（openssl 160/170，gnutls 100/110，openconnect
-   100–150）：`patch -p1 --dry-run` 逐个试打，失败 hunk 手工对齐后重新 `diff -u`。
+4. 按新源码重放 **8 个本项目补丁**（gnutls 100/110，openconnect 100–150）：
+   `patch -p1 --dry-run` 逐个试打，失败 hunk 手工对齐后重新 `diff -u`。
    重点锚点：`Makefile.in` 的 `am_libopenconnect_la_OBJECTS` 与
    `libopenconnect_la-dtls.lo: dtls.c`、150 号在 `openssl.c: openconnect_openssl_connect()`
-   的接管点、160 号在 `ssl/t1_enc.c: tls1_change_cipher_state()` 末尾、
-   170 号在 `ssl/tls13_enc.c: tls13_change_cipher_state()` 的
-   `ssl_set_new_record_layer()` 前、100/110 号在 `lib/constate.c` 的
+   的接管点、100/110 号在 `lib/constate.c` 的
    `_gnutls_set_keys()` / `_tls13_set_keys()` 末尾；
+   （OpenSSL 后端的 160/170 号补丁在快照分支里，需要时按 `ssl/t1_enc.c:
+   tls1_change_cipher_state()` 末尾、`ssl/tls13_enc.c: tls13_change_cipher_state()` 的
+   `ssl_set_new_record_layer()` 前两个锚点重放。）
 5. 只改 `Makefile.in`，绝不能同时改 `Makefile.am`（会触发 automake，SDK 里没有）；
-6. 双后端编译 + 符号验证（`readelf -sW openconnect | grep -c zxsec_`）+ 实机
+6. 编译 + 符号验证（`readelf -sW openconnect | grep -c zxsec_`）+ 实机
    A/B（`ZXSEC_DISABLE=1` 基线、30Mbps 定速），全部通过后再提交「我们的改动」commit；
    由于重写历史，推送用 `git push --force-with-lease`。
+
+## 减少用户态拷贝（实验路径）
+
+`zxsec-record.c` / `zxsec-glue.c` 里新增了四条路径，默认开启；任一项设成 `0`
+即回到原来的拷贝路径，方便逐项 A/B：
+
+| 环境变量 | 作用 | 关掉后的行为 |
+|---|---|---|
+| `ZXREC_TX_IOV` | DTLS `sendmmsg` / CSTP `writev` 直接引用 arena 里的线上记录，删掉 `tx_outbuf` / `tls_txbuf` 拷贝 | 写回连续输出缓冲再发 |
+| `ZXREC_RX_SPLIT` | CSTP 写方向使用独立 arena，解密明文保留在 RX 槽，删掉 `tls_plbuf` 暂存拷贝 | 拷进 `tls_plbuf` |
+| `ZXREC_RX_ARENA` | DTLS `recvmmsg` 直接收到 arena 槽，删掉 `rxbuf → arena` 拷贝 | 先收到 `rxbuf` 再拷入 arena |
+
+线上记录头写在槽内 `[16..36]` 的前缀里（AAD 仍在 `[0..127]`），密文仍在
+`slot + 128`；因此两个 iov 就能描述一条记录，不需要连续输出缓冲。
+
+限制与注意：
+
+- `ZXREC_RX_SPLIT=1` 会多开一个 `/dev/zx279133-sec` fd 与第二块 arena；
+  建议 `ZXREC_TX_IOV=1` 时保持 `RX_SPLIT=1`，否则 CSTP 非阻塞续写期间 TX 槽
+  可能被 RX 解密覆盖。
+- 同一条 DTLS 数据报里含多条应用记录时，首条留在原槽、后续记录按显式
+  `slot_ids[]` 分配到额外槽（只对额外记录拷贝一次），不会整批回退；
+  `ZXREC_RX_ARENA` 需要 arena 至少有 `2 × 16 = 32` 个槽，不足会自动关闭。
+- `ZXSEC_DEBUG` / `ZXSEC_NO_TXAGG` / `ZXSEC_STATS` / `ZXREC_SW_TAG` 在初始化时
+  缓存，热路径不再逐包 `getenv`；软件 tag 开关仍可用
+  `zxsec_rl_set_sw_tag()` 在运行时切换。
+
+### 批深度：`ZXREC_BATCH`（默认 16，上限 64）
+
+驱动侧 `max_batch` 上报就是 64，`ZX_SEC_MAX_BATCH` 也是 64，所以放大批深
+不需要改驱动。用户态原来卡在两个地方：`ZXREC_MAX_BATCH` 写死 16，以及
+`nslots = arena_size / slot_size = 1 MiB / 64 KiB = 16`。
+
+`ZXREC_BATCH=64` 时槽步长按 `arena_size / max_batch` 收紧到 16 KiB，1 MiB
+arena 正好 64 槽。槽步长只是用户态的布局约定，驱动只校验
+`data_off + span <= arena_size`，不看步长。
+
+代价：单 op 上限从 65280 降到 **16240**（16 KiB − AAD 128 − tag 16）。CSTP
+帧 ≤ MTU 碰不到，但满尺寸 TLS 记录是 16384 明文 + 1 类型 + 16 tag = 16401，
+差 161 字节装不下，会以记录过长断线重连。要消除这个悬崖就得把槽抬到
+20 KiB，arena 变成 1.25 MiB——**但 `arena_cached` 走 `alloc_pages_exact`，
+1 MiB 是 order-8，1.25 MiB 就是 order-9，分配失败率上升且失败会静默退回
+WC**，所以这里刻意停在 1 MiB。
+
+另外 `ARENA_OPS` 会把 4 KiB 的 ops 数组贴在 arena 尾部，64 槽刚好占满时它
+落在第 63 槽里，该槽 payload 上限降为 12144。只有一批真有 64 条记录时才
+会用到第 63 槽，实际不会触发。
+
+收益预期：批上限是「允许」不是「攒批」。30 Mbps 下 CSTP 大约每 400 µs 一条
+记录，一次 `read()` 通常只有 1–3 条，稳态批深远小于 16，放大到 64 只在突发
+时减少 ioctl 次数。要真正吃满必须主动 top-up 等数据，那会增加延迟，不做。
+
+- 四项都只减少用户态 `memcpy`，不改变线上格式，也不碰 `SUBMIT_BATCH` 的次数；
+  验证方式仍是 30Mbps 定速 A/B + `pd1_hw_fifo.enq` + 双后端编译。
+- 统计文件新增 `dtls_busy` / `cstp_busy`（驱动 EBUSY 与 glue 层重试总次数），
+  同时修正 `RX_SPLIT` 下 CSTP 写方向 seal 统计未计入的问题。
+
+## USER_PTR_DATA：接收方向零拷贝（实验路径，默认关）
+
+`ZXSEC_USERPTR=1` 时，CSTP 接收缓冲区改用 hugetlb 分配，`read()` 直接读进
+这块大页；解密时把密文地址交给驱动，驱动 `pin_user_pages` + `dma_map_single`
+之后由硬件原地读写，删掉「用户缓冲 → arena」那次 `memcpy`。
+
+需要内核侧配套：`target/linux/zte/patches-7.3/257-crypto-zx279133-ipsec.patch`
+里的 `ZX_SEC_OP_F_USER_PTR`（`zx_sec_op.reserved` 复用为 `user_ptr`）。
+
+**内核没更新也能跑。** 初始化时用 `ZX_SEC_IOC_QUERY_CAPS`（0x07）探一次
+能力，老驱动的 ioctl `default` 分支返回 `-ENOTTY`，程序据此把
+`ZXSEC_USERPTR` 静默关掉，退回 arena 路径，连接和功能都不受影响。
+
+这个探测是必要的，不能靠“提交一次试试”：老内核不认识
+`ZX_SEC_OP_F_USER_PTR`，会忽略标志位、按 `data_off=0` 从 arena 偏移 0
+解密，拿到的是垃圾，tag 校验失败返回 `-EBADMSG` 或 `-EINVAL`——不是
+`-EOPNOTSUPP`，走不到现有的跨页降级分支，结果是**直接断线**。
+
+前置条件：
+
+```
+echo 8 > /proc/sys/vm/nr_hugepages     # 8 × 2 MiB
+```
+
+没有预留大页时 `memfd_create(MFD_HUGETLB)` 会失败，程序自动退回
+`malloc` + arena 路径，功能不受影响。
+
+限制与注意：
+
+- **必须物理连续。** 硬件描述符只有 `src_phys` / `src2_phys` / `dst_phys`
+  三个地址，没有 SG 链表。驱动在 `pin` 之后逐页比对 PFN，不连续就返回
+  `-EOPNOTSUPP`，glue 层收到后永久降级到 arena 路径（`userptr_fb` 加一）。
+- 接收缓冲区尾部留 64 KiB，保证单条记录（≤16 KiB）不会跨 2 MiB 大页边界。
+- 只作用于 **CSTP/TCP 接收**。DTLS 走 `recvmmsg` 直接收到 arena 槽，本来
+  就没有这一跳；发送方向要改 OpenSSL 的 `wbio`，不在本路径范围内。
+- 启用后自动打开 `ZXREC_RX_SPLIT`：否则明文还要 `memcpy` 到 `tls_plbuf`，
+  等于把省下的拷贝又加回来。
+- 原地解密时硬件会把重算的 GCM tag 写回 tag 所在位置，覆盖线上 tag，
+  因此提交前先把线上 tag 备份到栈上，软件校验才有参照。
+- 统计文件新增 `userptr_ok`（成功批次数）/ `userptr_fb`（降级次数）。
+  `userptr_fb` 持续增长说明缓冲区跨页，检查大页预留与 `tls_rxbuf_cap`。
+- 验证：`ZXSEC_USERPTR=1` 与默认路径做 30Mbps 定速 A/B，对比 oc 核、
+  `userptr_ok` 增速、以及 `userptr_fb` 是否为 0。
+
+## kTLS（实验路径，默认关）
+
+`ZXSEC_KTLS=1` 时，CSTP 在握手完成后把 traffic key 装进内核
+`TLS_TX` / `TLS_RX`（`setsockopt(TCP_ULP, "tls")`），之后 socket 上读写的
+就是明文，用户态记录层（`zxsec-record.c` 的 CSTP 部分）整体让位给内核。
+线上格式不变，DTLS 不走这条路径。
+
+| 环境变量 | 作用 |
+|---|---|
+| `ZXSEC_KTLS=1` | 启用 kTLS（TLS1.2） |
+| `ZXSEC_KTLS_TLS13=1` | 额外允许 TLS1.3（见下方风险） |
+
+**它不是批量路径。** 内核 TLS 的软件实现是逐记录的：每次 `send()` 一条
+记录、一次 `crypto_aead_encrypt`，RX 也是每条记录一次解密。ZX279133 的
+SEC 驱动没有实现 `tls_dev_add`，`CONFIG_TLS_DEVICE` 也没开，所以没有
+“一次 doorbell 处理多条记录”的硬件卸载入口。和现有 16 条一批的
+`SUBMIT_BATCH` 相比，SEC 请求次数会多约 16 倍。它的定位是**简化记录层**
+（去掉用户态 AAD/nonce/seq/批提交），不是省 CPU；是否更快取决于单条 SEC
+请求开销与省下的拷贝/uncached arena 读之间的对比，必须实测。
+
+已知限制：
+
+- **ocserv 要求一条 TLS 记录恰好一个 CSTP 帧**（`parse_cstp_data()` 校验
+  `buf_size == 8 + pktlen`）。因此 `send()` 必须一次写完整个帧；非阻塞
+  socket 上发生短写时，内核已经把前半段作为一条记录发出去了，剩余部分
+  无法拼回同一记录，只能让连接失败重连（日志 `kTLS short write`）。
+- **TLS1.3 默认不启用**：post-handshake 消息（NewSessionTicket、KeyUpdate）
+  kTLS 无法交给用户态，收到会解密失败。需要 `ZXSEC_KTLS_TLS13=1` 显式开启，
+  并接受这个风险。
+- 安装顺序是 `TCP_ULP` → `TLS_TX` → `TLS_RX`。一旦 ULP 装上就无法回退到
+  用户态记录层；任一 `setsockopt` 失败都意味着这条连接不能继续用。
+- 只支持 AES-128-GCM / AES-256-GCM（与现有记录层的 gate 一致）。
+- 启用后 `ZXREC_TX_IOV` / `ZXREC_RX_SPLIT` / `ZXREC_RX_ARENA` 都不再参与
+  CSTP 路径（DTLS 仍按原开关走）。
+- 验证：`ZXSEC_KTLS=1` 与默认路径做 30Mbps 定速 A/B，对比 oc 核、
+  `pd1_hw_fifo.enq`；同时跑 `--no-dtls`、TLS1.2、大包 `wget`，确认没有
+  `short write` 与重连。

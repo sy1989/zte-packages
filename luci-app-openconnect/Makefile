@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-openconnect
 PKG_VERSION:=1.0.0
-PKG_RELEASE:=1
+PKG_RELEASE:=3
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -18,7 +18,7 @@ define Package/luci-app-openconnect
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI OpenConnect VPN status, control and ZXSEC telemetry
-  DEPENDS:=+luci-base +luci-mod-network +rpcd +openconnect
+  DEPENDS:=+luci-base +luci-mod-network +luci-proto-openconnect +rpcd +openconnect
   DEFAULT:=n
 endef
 define Package/luci-app-openconnect/description
@@ -27,6 +27,12 @@ define Package/luci-app-openconnect/description
   packets/bytes, HW batch statistics from /var/run/openconnect-zxsec.stats),
   logs, basic connection settings written to /etc/config/network, and a
   per-interface multi-server switcher that keeps network uri/auto in sync.
+
+  The netifd protocol UI itself comes from luci-proto-openconnect: this
+  package only provides the 'luci.openconnect' rpcd backend (status, logs,
+  actions, certificate read/write) plus the overview page. It used to ship
+  its own www/luci-static/resources/protocol/openconnect.js, which collided
+  with luci-proto-openconnect on apk (both packages owning the same path).
 endef
 
 define Package/luci-app-openconnect/conffiles
@@ -51,7 +57,7 @@ define Package/luci-app-openconnect/install
 	$(INSTALL_BIN) ./root/etc/uci-defaults/99-openconnect-defaults $(1)/etc/uci-defaults/99-openconnect-defaults
 
 	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) ./root/etc/init.d/openconnect-servers $(1)/etc/init.d/openconnect-servers
+	$(INSTALL_BIN) ./root/etc/init.d/openconnect-ui $(1)/etc/init.d/openconnect-ui
 
 	$(INSTALL_DIR) $(1)/usr/libexec/openconnect
 	$(INSTALL_BIN) ./root/usr/libexec/openconnect/switch $(1)/usr/libexec/openconnect/switch
@@ -67,9 +73,6 @@ define Package/luci-app-openconnect/install
 
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/openconnect
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/openconnect/overview.js $(1)/www/luci-static/resources/view/openconnect/overview.js
-
-	$(INSTALL_DIR) $(1)/www/luci-static/resources/protocol
-	$(INSTALL_DATA) ./htdocs/luci-static/resources/protocol/openconnect.js $(1)/www/luci-static/resources/protocol/openconnect.js
 endef
 
 $(eval $(call BuildPackage,luci-app-openconnect))

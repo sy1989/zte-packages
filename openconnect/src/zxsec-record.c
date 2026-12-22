@@ -24,7 +24,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define ZXREC_AAD_OFF    128
+/* 线上头写在 AAD 之后、数据区之前的空闲前缀里；AAD 实际最多 13B，
+ * 选 16 字节对齐，后面 21B（DTLS 头 13 + 显式 IV 8）不会碰到 128。 */
+#define ZXREC_WIRE_HDR_OFF 16
 
 /* NPU 忙时的短退避参数：8 次 × 500us ≈ 4ms 上限 */
 #define ZXREC_BUSY_RETRIES  8
@@ -96,8 +98,9 @@ struct zxsec_rl {
     size_t   max_data_arena;   /* ops 数组所在槽的 payload 上限（< max_data）*/
     struct zxrec_dir r, w;
     int      is_dtls;
+    int      sw_tag;             /* 缓存 ZXREC_SW_TAG，避免每批 getenv */
     /* 统计 */
-    unsigned long seal_ops, open_ops, batches;
+    unsigned long seal_ops, open_ops, batches, busy_retries;
 };
 
 /* ---------------- 设备与槽位 ---------------- */
@@ -126,11 +129,38 @@ int zxsec_rl_init(struct zxsec_rl **out)
         return -EIO;
     }
 
+    {
+        const char *e = getenv("ZXREC_SW_TAG");
+
+        rl->sw_tag = !(e && !strcmp(e, "0"));
+    }
+
     rl->arena_size = info.arena_size ? info.arena_size : (2u << 20);
     rl->slot_size  = info.slot_size  ? info.slot_size  : (64u << 10);
-    rl->max_batch  = info.max_batch  ? info.max_batch  : ZXREC_MAX_BATCH;
-    if (rl->max_batch > ZXREC_MAX_BATCH)
-        rl->max_batch = ZXREC_MAX_BATCH;
+    /* 默认批深保持 16（与既有行为一致），ZXREC_BATCH 可放大到硬件上限 64。
+     * 槽步长只是用户态的布局约定，驱动只校验 data_off+span <= arena_size，
+     * 所以 1 MiB arena 里放 64 槽就把步长收紧到 16 KiB，单 op 上限随之从
+     * 65280 降到 16240。CSTP 帧 <= MTU 碰不到，只有满尺寸 TLS 记录
+     * （16384 明文 + 1 类型 + 16 tag = 16401）会撞上限，日志里能看到
+     * "record too long" 后断线重连。 */
+    {
+        uint32_t want = ZXREC_DEF_BATCH;
+        const char *e = getenv("ZXREC_BATCH");
+
+        if (e && *e)
+            want = (uint32_t)strtoul(e, NULL, 10);
+        if (info.max_batch && want > info.max_batch)
+            want = info.max_batch;
+        if (want > ZXREC_MAX_BATCH)
+            want = ZXREC_MAX_BATCH;
+        rl->max_batch = want ? want : ZXREC_DEF_BATCH;
+    }
+    if ((uint64_t)rl->slot_size * rl->max_batch > rl->arena_size) {
+        uint32_t fit = rl->arena_size / rl->max_batch;
+
+        if (fit >= 4096)
+            rl->slot_size = fit;
+    }
     rl->nslots   = rl->arena_size / rl->slot_size;
     /* 单 op payload 同时受槽位布局和驱动 max_op_len 限制；按槽位算出的
      * 65392 超过驱动上限 65280，必须 clamp，否则大包会被驱动拒绝。 */
@@ -190,6 +220,20 @@ int zxsec_rl_init(struct zxsec_rl **out)
     return 0;
 }
 
+uint8_t *zxsec_rl_arena(struct zxsec_rl *rl, uint32_t *slot_size)
+{
+    if (!rl)
+        return NULL;
+    if (slot_size)
+        *slot_size = rl->slot_size;
+    return rl->arena;
+}
+
+uint32_t zxsec_rl_nslots(struct zxsec_rl *rl)
+{
+    return rl ? rl->nslots : 0;
+}
+
 void zxsec_rl_close(struct zxsec_rl *rl)
 {
     if (!rl)
@@ -211,11 +255,15 @@ void zxsec_rl_close(struct zxsec_rl *rl)
 }
 
 void zxsec_rl_stats(struct zxsec_rl *rl, unsigned long *seal_ops,
-                    unsigned long *open_ops, unsigned long *batches)
+                    unsigned long *open_ops, unsigned long *batches,
+                    unsigned long *busy_retries)
 {
+    if (!rl)
+        return;
     if (seal_ops) *seal_ops = rl->seal_ops;
     if (open_ops) *open_ops = rl->open_ops;
     if (batches)  *batches  = rl->batches;
+    if (busy_retries) *busy_retries = rl->busy_retries;
 }
 
 /* ---------------- 密钥 ---------------- */
@@ -427,6 +475,7 @@ static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
          * 而非把它当成普通 ioctl 错误。总上限约 4ms，避免阻塞主循环。 */
         if (errno == EBUSY && busy_retries < ZXREC_BUSY_RETRIES) {
             busy_retries++;
+            rl->busy_retries++;
             ZXDBG("SUBMIT_BATCH busy, retry %d/%d\n",
                   busy_retries, ZXREC_BUSY_RETRIES);
             usleep(ZXREC_BUSY_USLEEP);
@@ -473,8 +522,9 @@ static int rl_submit(struct zxsec_rl *rl, struct zx_sec_op *reqs,
 }
 
 static void rl_fill_req(struct zx_sec_op *r, uint32_t sess,
-                        uint32_t slot_base, size_t data_len,
-                        const uint8_t *nonce12, size_t aad_len, int is_dec)
+                        uint32_t slot_base, uint32_t data_off,
+                        size_t data_len, const uint8_t *nonce12,
+                        size_t aad_len, int is_dec, uint64_t user_ptr)
 {
     static int w4b0 = -1;
 
@@ -492,18 +542,24 @@ static void rl_fill_req(struct zx_sec_op *r, uint32_t sess,
     r->dir = (uint8_t)(is_dec ? w4b0 : 0);
     r->tag_len = ZXREC_TAG_LEN;
     r->aad_len = (uint16_t)aad_len;
-    r->data_off = slot_base + ZXREC_AAD_OFF;
+    r->data_off = data_off;
     r->aad_off = slot_base;              /* 旧结构里的 slot_off，官方名为 aad_off */
     r->payload_len = (uint32_t)data_len;
     memcpy(r->iv, nonce12, ZXREC_NONCE_LEN);
+    if (user_ptr) {
+        /* 原地解密：data_off 相对 user_ptr，硬件直接读写调用方缓冲区。
+         * aad_off 仍是 arena 偏移——AAD 由驱动搬进槽内 ctx，不走用户内存。 */
+        r->flags |= ZX_SEC_OP_F_USER_PTR;
+        r->user_ptr = user_ptr;
+    }
 }
 
 /* ---------------- 加密（TX） ---------------- */
 
-int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
-                  const struct iovec *in, int n,
-                  uint8_t *out, size_t outcap, size_t *outlen,
-                  struct iovec *dgram_out, int max_dgrams, int *n_dgrams)
+int zxsec_rl_seal_wire(struct zxsec_rl *rl, int is_dtls,
+                       const struct iovec *in, int n,
+                       struct zxrec_wire *wire, int max_wire,
+                       int *n_wire, size_t *wire_len)
 {
     struct zxrec_dir *d = &rl->w;
     struct zx_sec_op stack_ops[ZXREC_MAX_BATCH];
@@ -511,8 +567,9 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
     uint64_t seq8[ZXREC_MAX_BATCH];
     uint32_t slot_base[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
-    uint8_t *cursor = out;
     int tls13 = !is_dtls && d->tls13;
+    size_t total = 0;
+    uint64_t seq0 = d->seq;
     int ret;
 
     if (!d->have_key) {
@@ -523,6 +580,8 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
         ZXDBG("seal: bad n=%d max_batch=%u\n", n, rl->max_batch);
         return -EINVAL;
     }
+    if (!wire || max_wire < n)
+        return -ENOBUFS;
 
     for (int i = 0; i < n; i++) {
         slot_base[i] = (uint32_t)i * rl->slot_size;
@@ -557,35 +616,41 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
                 build_nonce13(d, nonce12, seq8[i]);
             else
                 build_nonce(d, nonce12, seq8[i]);
-            rl_fill_req(&reqs[i], d->sess_id, slot_base[i], ct_len[i],
-                        nonce12, tls13 ? ZXREC_AAD13_LEN : ZXREC_AAD_LEN, 0);
+            rl_fill_req(&reqs[i], d->sess_id, slot_base[i],
+                        slot_base[i] + ZXREC_AAD_OFF, ct_len[i],
+                        nonce12, tls13 ? ZXREC_AAD13_LEN : ZXREC_AAD_LEN, 0,
+                        0);
         }
         d->seq++;                       /* TLS 计数器跨记录递增 */
     }
 
     ret = rl_submit(rl, reqs, n);
-    if (ret)
+    if (ret) {
+        /* 序号在提交前就递增了；提交失败必须回滚，否则上层重试会留下
+         * 序号空洞——CSTP/TLS 对端会因此全部解密失败。 */
+        d->seq = seq0;
         return ret;
+    }
     rl->seal_ops += (unsigned long)n;
 
     for (int i = 0; i < n; i++) {
-        size_t rec_payload, rec_total;
+        size_t rec_payload, hdr_len, prefix_len;
+        uint8_t *slot = rl->arena + slot_base[i];
+        uint8_t *h = slot + ZXREC_WIRE_HDR_OFF;
+        uint64_t s = seq8[i] & 0xffffffffffffULL;
 
         if (tls13) {
             rec_payload = ct_len[i] + ZXREC_TAG_LEN;
-            rec_total = ZXREC_TLS_HDR_LEN + rec_payload;
+            hdr_len = ZXREC_TLS_HDR_LEN;
+            prefix_len = hdr_len;
         } else {
             rec_payload = ct_len[i] + ZXREC_EXPLICIT_IV_LEN + ZXREC_TAG_LEN;
-            rec_total = (is_dtls ? ZXREC_DTLS_HDR_LEN : ZXREC_TLS_HDR_LEN)
-                        + rec_payload;
+            hdr_len = is_dtls ? ZXREC_DTLS_HDR_LEN : ZXREC_TLS_HDR_LEN;
+            prefix_len = hdr_len + ZXREC_EXPLICIT_IV_LEN;
         }
 
-        if ((size_t)(cursor - out) + rec_total > outcap)
-            return -ENOBUFS;
-
+        /* 线上头写在槽前缀，不再写进调用方的连续输出缓冲 */
         if (is_dtls) {
-            uint8_t *h = cursor;
-            uint64_t s = seq8[i] & 0xffffffffffffULL;   /* 48 位 seq */
             h[0] = REC_APPDATA;
             h[1] = VER_DTLS12_HI;
             h[2] = VER_DTLS12_LO;
@@ -600,66 +665,100 @@ int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
             h[11] = (uint8_t)(rec_payload >> 8);
             h[12] = (uint8_t)(rec_payload & 0xff);
         } else {
-            /* TLS1.2 与 TLS1.3 的明文记录头完全同型：0x17,0x0303,len */
-            cursor[0] = REC_APPDATA;
-            cursor[1] = VER_TLS12_HI;
-            cursor[2] = VER_TLS12_LO;
-            cursor[3] = (uint8_t)(rec_payload >> 8);
-            cursor[4] = (uint8_t)(rec_payload & 0xff);
+            h[0] = REC_APPDATA;
+            h[1] = VER_TLS12_HI;
+            h[2] = VER_TLS12_LO;
+            h[3] = (uint8_t)(rec_payload >> 8);
+            h[4] = (uint8_t)(rec_payload & 0xff);
         }
-        {
-            uint8_t *dst = cursor + (is_dtls ? ZXREC_DTLS_HDR_LEN
-                                             : ZXREC_TLS_HDR_LEN);
-            uint8_t *slot = rl->arena + slot_base[i];
+        if (!tls13) {
+            /* 显式 nonce 紧跟记录头，放在同一个 iov 里；内容就是 seq8 */
+            uint64_t sn = seq8[i];
+            for (int k = 0; k < ZXREC_EXPLICIT_IV_LEN; k++)
+                h[hdr_len + k] = (uint8_t)(sn >> (56 - 8 * k));
+        }
 
-            if (tls13) {
-                /* 记录体 = 密文 ‖ tag（1.3 无显式 nonce） */
-                memcpy(dst, slot + ZXREC_AAD_OFF, rec_payload);
-            } else {
-                uint64_t sn = seq8[i];
-                /* 记录体 = 显式 nonce(8) || 密文 || tag。显式部分就是 seq
-                 * （DTLS 为 epoch||seq48），必须与实际加密用的 nonce 一致，
-                 * 对端靠它重建 12 字节 nonce。漏写会让对端把密文前 8 字节
-                 * 当成 nonce，整条记录解密失败。 */
-                for (int k = 0; k < ZXREC_EXPLICIT_IV_LEN; k++)
-                    dst[k] = (uint8_t)(sn >> (56 - 8 * k));
-                memcpy(dst + ZXREC_EXPLICIT_IV_LEN, slot + ZXREC_AAD_OFF,
-                       ct_len[i] + ZXREC_TAG_LEN);
-            }
-        }
-        if (dgram_out && i < max_dgrams) {
-            dgram_out[i].iov_base = cursor;
-            dgram_out[i].iov_len  = rec_total;
-        }
-        cursor += rec_total;
+        wire[i].hdr.iov_base = h;
+        wire[i].hdr.iov_len  = prefix_len;
+        wire[i].body.iov_base = slot + ZXREC_AAD_OFF;
+        wire[i].body.iov_len  = rec_payload - (tls13 ? 0 : ZXREC_EXPLICIT_IV_LEN);
+        total += wire[i].hdr.iov_len + wire[i].body.iov_len;
     }
 
+    if (n_wire)
+        *n_wire = n;
+    if (wire_len)
+        *wire_len = total;
+    return 0;
+}
+
+int zxsec_rl_seal(struct zxsec_rl *rl, int is_dtls,
+                  const struct iovec *in, int n,
+                  uint8_t *out, size_t outcap, size_t *outlen,
+                  struct iovec *dgram_out, int max_dgrams, int *n_dgrams)
+{
+    struct zxrec_wire wire[ZXREC_MAX_BATCH];
+    int n_wire = 0, i;
+    size_t total = 0, cursor = 0;
+    int ret;
+
+    ret = zxsec_rl_seal_wire(rl, is_dtls, in, n, wire, ZXREC_MAX_BATCH,
+                             &n_wire, &total);
+    if (ret)
+        return ret;
+    if (total > outcap)
+        return -ENOBUFS;
+
+    for (i = 0; i < n_wire; i++) {
+        size_t start = cursor;
+
+        memcpy(out + cursor, wire[i].hdr.iov_base, wire[i].hdr.iov_len);
+        cursor += wire[i].hdr.iov_len;
+        memcpy(out + cursor, wire[i].body.iov_base, wire[i].body.iov_len);
+        cursor += wire[i].body.iov_len;
+        if (dgram_out && i < max_dgrams) {
+            dgram_out[i].iov_base = out + start;
+            dgram_out[i].iov_len  = cursor - start;
+        }
+    }
     if (n_dgrams)
-        *n_dgrams = is_dtls ? n : 0;
-    *outlen = (size_t)(cursor - out);
+        *n_dgrams = is_dtls ? n_wire : 0;
+    if (outlen)
+        *outlen = cursor;
     return 0;
 }
 
 /* ---------------- 解密（RX） ---------------- */
 
-/* 软件 tag 校验开关：默认开。ZXREC_SW_TAG=0 关闭（硬件行为调查用）。
- * 每次读 env（不缓存），selftest 可运行中切换。 */
-static int zx_sw_tag(void)
+/* 软件 tag 校验开关：初始化时从 ZXREC_SW_TAG 读入并缓存，热路径不再 getenv。
+ * 运行时切换请用 zxsec_rl_set_sw_tag()（selftest / 排障）。 */
+static int zx_sw_tag(struct zxsec_rl *rl)
 {
-    const char *e = getenv("ZXREC_SW_TAG");
-    return !(e && !strcmp(e, "0"));
+    return rl->sw_tag;
+}
+
+void zxsec_rl_set_sw_tag(struct zxsec_rl *rl, int on)
+{
+    if (rl)
+        rl->sw_tag = on ? 1 : 0;
 }
 
 int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                        const struct iovec *in, int n,
-                       struct iovec *out, int *out_lens, uint8_t *types)
+                       struct iovec *out, int *out_lens, uint8_t *types,
+                       const uint32_t *slot_ids, int input_in_arena)
 {
     struct zxrec_dir *d = &rl->r;
     struct zx_sec_op stack_ops[ZXREC_MAX_BATCH];
     struct zx_sec_op *reqs = rl_ops_buf(rl, stack_ops);
     uint32_t slot_base[ZXREC_MAX_BATCH];
+    uint32_t data_off[ZXREC_MAX_BATCH];
     size_t ct_len[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];
+    /* 逐条记录是否原地解密：第二个循环（tag 校验）还要用，必须按条保存 */
+    int in_place[ZXREC_MAX_BATCH];
+    /* 原地解密（in_place）时硬件重算的 tag 会盖掉线上 tag，先留一份 */
+    uint8_t tag_save[ZXREC_MAX_BATCH][ZXREC_TAG_LEN];
 
     if (!d->have_key)
         return -EINVAL;
@@ -669,6 +768,9 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
     for (int i = 0; i < n; i++) {
         const uint8_t *p = in[i].iov_base;
         size_t len = in[i].iov_len;
+        size_t rel = input_in_arena
+            ? (size_t)((uintptr_t)p - (uintptr_t)rl->arena) : 0;
+        uint32_t slot;
         uint16_t epoch;
         uint64_t seq48;
 
@@ -683,6 +785,7 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
         /* 头部 payload = 显式 nonce + 密文 + tag */
         {
             size_t body = ((size_t)p[11] << 8) | p[12];
+
             if (body < ZXREC_EXPLICIT_IV_LEN + ZXREC_TAG_LEN) {
                 ZXDBG("open_dtls[%d]: short body %zu\n", i, body);
                 return -EBADMSG;
@@ -695,25 +798,60 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
                   i, ct_len[i], len - ZXREC_DTLS_HDR_LEN);
             return -EBADMSG;
         }
-        slot_base[i] = (uint32_t)i * rl->slot_size;
-        if (ct_len[i] > rl_slot_cap(rl, slot_base[i])) {
-            ZXDBG("open_dtls[%d]: ct too big %zu cap=%zu\n",
-                  i, ct_len[i], rl_slot_cap(rl, slot_base[i]));
+
+        if (slot_ids)
+            slot = slot_ids[i];
+        else if (input_in_arena)
+            slot = (uint32_t)(rel / rl->slot_size) * rl->slot_size;
+        else
+            slot = (uint32_t)i * rl->slot_size;
+        if (slot >= rl->arena_size || slot % rl->slot_size) {
+            ZXDBG("open_dtls[%d]: bad slot %u\n", i, slot);
             return -EINVAL;
+        }
+        /* 只有"数据报首条记录恰好落在自己槽的数据区"才能原地解密。
+         * 同报后续记录虽也在 arena，但用的是另一个槽，必须拷过去。 */
+        in_place[i] = input_in_arena && rel == (size_t)slot + ZXREC_AAD_OFF;
+        slot_base[i] = slot;
+        data_off[i] = in_place[i]
+            ? (uint32_t)(rel + ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN)
+            : slot + ZXREC_AAD_OFF;
+        {
+            size_t cap = rl_slot_cap(rl, slot);
+
+            if (in_place[i])
+                cap = cap > ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN
+                    ? cap - (ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN) : 0;
+            if (ct_len[i] > cap) {
+                ZXDBG("open_dtls[%d]: ct too big %zu cap=%zu\n",
+                      i, ct_len[i], cap);
+                return -EINVAL;
+            }
         }
 
         seq8[i] = ((uint64_t)epoch << 48) | seq48;
-        uint8_t *slot = rl->arena + slot_base[i];
-        build_aad(slot, seq8[i], ct_len[i], 1);
-        /* 密文 + tag 一起拷入（跳过 8 字节显式 nonce） */
-        memcpy(slot + ZXREC_AAD_OFF,
-               p + ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN,
-               ct_len[i] + ZXREC_TAG_LEN);
+        if (in_place[i] && zx_sw_tag(rl))
+            memcpy(tag_save[i],
+                   p + ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN + ct_len[i],
+                   ZXREC_TAG_LEN);
+        {
+            uint8_t *dst_slot = rl->arena + slot;
+
+            build_aad(dst_slot, seq8[i], ct_len[i], 1);
+            if (!in_place[i]) {
+                /* 显式 nonce 留在原处，密文 + tag 进本槽数据区。
+                 * 源可能同在 arena（同报后续记录）；目的已换成独立槽，
+                 * 仍用 memmove 防重叠。 */
+                memmove(dst_slot + ZXREC_AAD_OFF,
+                        p + ZXREC_DTLS_HDR_LEN + ZXREC_EXPLICIT_IV_LEN,
+                        ct_len[i] + ZXREC_TAG_LEN);
+            }
+        }
 
         uint8_t nonce12[ZXREC_NONCE_LEN];
         build_nonce(d, nonce12, seq8[i]);
-        rl_fill_req(&reqs[i], d->sess_id, slot_base[i], ct_len[i],
-                    nonce12, ZXREC_AAD_LEN, 1);
+        rl_fill_req(&reqs[i], d->sess_id, slot_base[i], data_off[i], ct_len[i],
+                    nonce12, ZXREC_AAD_LEN, 1, 0);
     }
 
     int ret = rl_submit(rl, reqs, n);
@@ -727,12 +865,15 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
      * 比较，开销可忽略）。任一记录不匹配返回 -EBADMSG。
      * ZXREC_SW_TAG=0 可关闭软件校验（硬件行为调查用）。
      */
-    if (zx_sw_tag()) {
+    if (zx_sw_tag(rl)) {
         for (int i = 0; i < n; i++) {
-            const uint8_t *wire_tag = (const uint8_t *)in[i].iov_base
-                                      + ZXREC_DTLS_HDR_LEN
-                                      + ZXREC_EXPLICIT_IV_LEN + ct_len[i];
-            const uint8_t *hw_tag = rl->arena + slot_base[i] + ZXREC_AAD_OFF + ct_len[i];
+            const uint8_t *wire_tag =
+                in_place[i]
+                ? tag_save[i]
+                : (const uint8_t *)in[i].iov_base
+                  + ZXREC_DTLS_HDR_LEN
+                  + ZXREC_EXPLICIT_IV_LEN + ct_len[i];
+            const uint8_t *hw_tag = rl->arena + data_off[i] + ct_len[i];
             if (zxsec_tag_diff(hw_tag, wire_tag, ZXREC_TAG_LEN)) {
                 ZXDBG("open_dtls[%d]: tag mismatch (seq %llu)\n",
                       i, (unsigned long long)seq8[i]);
@@ -741,25 +882,31 @@ int zxsec_rl_open_dtls(struct zxsec_rl *rl,
         }
     }
     for (int i = 0; i < n; i++) {
-        out[i].iov_base = rl->arena + slot_base[i] + ZXREC_AAD_OFF;
+        out[i].iov_base = rl->arena + data_off[i];
         out_lens[i] = (int)ct_len[i];
         types[i] = REC_APPDATA;
     }
     return 0;
 }
 
-int zxsec_rl_open_tls(struct zxsec_rl *rl,
-                      const struct iovec *in, int n,
-                      struct iovec *out, int *out_lens,
-                      uint8_t *types)
+static int open_tls_impl(struct zxsec_rl *rl,
+                         const struct iovec *in, int n,
+                         struct iovec *out, int *out_lens,
+                         uint8_t *types, int va)
 {
     struct zxrec_dir *d = &rl->r;
     struct zx_sec_op stack_ops[ZXREC_MAX_BATCH];
     struct zx_sec_op *reqs = rl_ops_buf(rl, stack_ops);
     uint32_t slot_base[ZXREC_MAX_BATCH];
+    uint32_t data_off[ZXREC_MAX_BATCH];
+    uint64_t uptr[ZXREC_MAX_BATCH];
+    /* 原地解密时硬件会把重算 tag 写回 tag 所在位置，把线上 tag 覆盖掉，
+     * 所以提交前先留一份，软件校验才有参照。 */
+    uint8_t tag_save[ZXREC_MAX_BATCH][ZXREC_TAG_LEN];
     size_t ct_len[ZXREC_MAX_BATCH];
     uint64_t seq8[ZXREC_MAX_BATCH];
     int tls13 = d->tls13;
+    uint64_t seq0 = d->seq;
 
     if (!d->have_key)
         return -EINVAL;
@@ -833,16 +980,26 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
         }
         slot_base[i] = (uint32_t)i * rl->slot_size;
         uint8_t *slot = rl->arena + slot_base[i];
+        const uint8_t *ct = p + ZXREC_TLS_HDR_LEN
+                            + (tls13 ? 0 : ZXREC_EXPLICIT_IV_LEN);
         if (tls13) {
             /* AAD = 这条记录的 5B 记录头原样（0x17,0303,len 已在线上） */
             memcpy(slot, p, ZXREC_AAD13_LEN);
         } else {
             build_aad(slot, seq8[i], ct_len[i], 0);
         }
-        memcpy(slot + ZXREC_AAD_OFF,
-               p + ZXREC_TLS_HDR_LEN
-                 + (tls13 ? 0 : ZXREC_EXPLICIT_IV_LEN),
-               ct_len[i] + ZXREC_TAG_LEN);
+        if (va) {
+            /* 密文留在调用方缓冲区里原地解密：user_ptr 指向密文起点，
+             * data_off 相对它，驱动 pin 后由硬件直接读写这块内存。 */
+            uptr[i] = (uint64_t)(uintptr_t)ct;
+            data_off[i] = 0;
+            if (zx_sw_tag(rl))
+                memcpy(tag_save[i], ct + ct_len[i], ZXREC_TAG_LEN);
+        } else {
+            memcpy(slot + ZXREC_AAD_OFF, ct, ct_len[i] + ZXREC_TAG_LEN);
+            uptr[i] = 0;
+            data_off[i] = slot_base[i] + ZXREC_AAD_OFF;
+        }
 
         {
             uint8_t nonce12[ZXREC_NONCE_LEN];
@@ -851,31 +1008,40 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
                 build_nonce13(d, nonce12, seq8[i]);
             else
                 build_nonce(d, nonce12, seq8[i]);
-            rl_fill_req(&reqs[i], d->sess_id, slot_base[i], ct_len[i],
-                        nonce12,
-                        tls13 ? ZXREC_AAD13_LEN : ZXREC_AAD_LEN, 1);
+            rl_fill_req(&reqs[i], d->sess_id, slot_base[i], data_off[i],
+                        ct_len[i], nonce12,
+                        tls13 ? ZXREC_AAD13_LEN : ZXREC_AAD_LEN, 1,
+                        uptr[i]);
         }
     }
     if (tls13)
         d->seq += (uint64_t)n;          /* 本批消耗的序号 */
 
     int ret = rl_submit(rl, reqs, n);
-    if (ret)
+    if (ret) {
+        /* 1.2 逐条重放 seq、1.3 批前 += n；提交失败都要回滚，避免重试
+         * 时漏掉序号导致后续记录全部 tag 失配。 */
+        d->seq = seq0;
         return ret;
+    }
     rl->open_ops += (unsigned long)n;
 
     /* tag 校验在软件做（硬件把重算 tag 写回槽内，见上方注释） */
-    if (zx_sw_tag()) {
+    if (zx_sw_tag(rl)) {
         for (int i = 0; i < n; i++) {
-            const uint8_t *wire_tag = (const uint8_t *)in[i].iov_base
-                                      + ZXREC_TLS_HDR_LEN
-                                      + (tls13 ? 0 : ZXREC_EXPLICIT_IV_LEN)
-                                      + ct_len[i];
-            const uint8_t *hw_tag = rl->arena + slot_base[i] + ZXREC_AAD_OFF + ct_len[i];
+            const uint8_t *wire_tag = va
+                ? tag_save[i]
+                : (const uint8_t *)in[i].iov_base
+                  + ZXREC_TLS_HDR_LEN
+                  + (tls13 ? 0 : ZXREC_EXPLICIT_IV_LEN)
+                  + ct_len[i];
+            const uint8_t *hw_tag = va
+                ? (const uint8_t *)(uintptr_t)uptr[i] + ct_len[i]
+                : rl->arena + slot_base[i] + ZXREC_AAD_OFF + ct_len[i];
             if (zxsec_tag_diff(hw_tag, wire_tag, ZXREC_TAG_LEN)) {
                 ZXDBG("open_tls[%d]: tag mismatch (seq %llu)\n",
                       i, (unsigned long long)seq8[i]);
-                if (zxdbg()) {
+                if (zxdbg() && !va) {
                     uint8_t *base = rl->arena + slot_base[i] + ZXREC_AAD_OFF;
                     fprintf(stderr, "[zxdbg]   wire_tag: ");
                     for (int k = 0; k < 16; k++) fprintf(stderr, "%02x", wire_tag[k]);
@@ -890,7 +1056,9 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
         }
     }
     for (int i = 0; i < n; i++) {
-        const uint8_t *plain = rl->arena + slot_base[i] + ZXREC_AAD_OFF;
+        const uint8_t *plain = va
+            ? (const uint8_t *)(uintptr_t)uptr[i]
+            : rl->arena + slot_base[i] + ZXREC_AAD_OFF;
 
         out[i].iov_base = (void *)plain;
         if (tls13) {
@@ -914,6 +1082,22 @@ int zxsec_rl_open_tls(struct zxsec_rl *rl,
         }
     }
     return 0;
+}
+
+int zxsec_rl_open_tls(struct zxsec_rl *rl,
+                      const struct iovec *in, int n,
+                      struct iovec *out, int *out_lens,
+                      uint8_t *types)
+{
+    return open_tls_impl(rl, in, n, out, out_lens, types, 0);
+}
+
+int zxsec_rl_open_tls_va(struct zxsec_rl *rl,
+                         const struct iovec *in, int n,
+                         struct iovec *out, int *out_lens,
+                         uint8_t *types)
+{
+    return open_tls_impl(rl, in, n, out, out_lens, types, 1);
 }
 
 int zxsec_rl_stream_parse(const uint8_t *buf, size_t len,

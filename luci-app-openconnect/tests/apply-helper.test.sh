@@ -26,7 +26,7 @@ log="$OC_TEST_LOG"
 case "$cmd" in
 	get)
 		case "$key" in
-			openconnect-ui.*.enable|openconnect-ui.*.servername_selected)
+			openconnect-ui.*.enable|openconnect-ui.*.servername_selected|openconnect-ui.*.port|openconnect-ui.*.usergroup)
 				short="${key#openconnect-ui.}"
 				sed -n "s/^$short=//p" "$state"
 				;;
@@ -34,10 +34,12 @@ case "$cmd" in
 				short="${key#openconnect-ui.}"
 				if grep -q "^$short.type=vpn$" "$state"; then echo vpn; else exit 1; fi
 				;;
-			network.*.uri|network.*.auto)
-				sed -n "s/^$key=//p" "$state"
-				;;
 			network.*)
+				# 任意 network.<section>.<option>：state 里有就直接返回，模拟 uci 合并后的读取
+				if grep -q "^$key=" "$state"; then
+					sed -n "s/^$key=//p" "$state"
+					exit 0
+				fi
 				short="${key#network.}"
 				if grep -q "^network.$short.exists=1$" "$state"; then echo interface; else exit 1; fi
 				;;
@@ -45,8 +47,17 @@ case "$cmd" in
 		esac
 		;;
 	show)
-		[ "$key" = "openconnect-ui" ] || exit 1
-		sed -n 's/^\([^.]*\)\.type=vpn$/openconnect-ui.\1=vpn/p' "$state"
+		case "$key" in
+			openconnect-ui)
+				sed -n 's/^\([^.]*\)\.type=vpn$/openconnect-ui.\1=vpn/p' "$state"
+				;;
+			openconnect-ui.*)
+				# uci show <pkg>.<section>：用于区分"选项为空"和"选项没配"
+				sec="${key#openconnect-ui.}"
+				sed -n "s/^\($sec\.[^=]*\)=\(.*\)$/openconnect-ui.\1='\2'/p" "$state"
+				;;
+			*) exit 1 ;;
+		esac
 		;;
 	set|delete|add_list|commit)
 		echo "uci $cmd $key" >> "$log"
@@ -152,5 +163,196 @@ if run_helper sync-network bad-name test.com 1 >/dev/null 2>&1; then
 	exit 1
 fi
 [ -s "$LOG" ] && { echo "unexpected log for invalid section" >&2; exit 1; }
+
+# 6. uri 只写 scheme://host:port；uri 里的用户组路径拆出来写 network.usergroup
+#    （proto 用 --usergroup 传，和把组放在 URL 路径里等价）
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2.com
+network.op.exists=1
+network.op.uri=https://1.com:8443/group
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com:8443
+uci set network.op.auto=1
+uci set network.op.usergroup=group
+uci commit network
+ifdown op
+ifup op"
+
+# 7. 条目写成完整 URL 时端口以条目为准，路径同样拆到 usergroup
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=https://3.com:9443/other
+network.op.exists=1
+network.op.uri=https://1.com:8443/group
+network.op.auto=1
+EOF
+run_helper apply-row op https://3.com:9443/other 1 1.com
+assert_log "uci set network.op.uri=https://3.com:9443
+uci set network.op.auto=1
+uci set network.op.usergroup=other
+uci commit network
+ifdown op
+ifup op"
+
+# 8. 旧配置只有 server(+port)：uri 与 server/port 同步更新，端口沿用旧配置
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2.com
+network.op.exists=1
+network.op.server=1.com
+network.op.port=8443
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com:8443
+uci set network.op.auto=1
+uci set network.op.server=2.com
+uci set network.op.port=8443
+uci commit network
+ifdown op
+ifup op"
+
+# 9. 接口显式配了 usergroup：不继承 uri 路径，用户组交给 --usergroup
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2.com
+network.op.exists=1
+network.op.uri=https://1.com/g1
+network.op.usergroup=g1
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com
+uci set network.op.auto=1
+uci commit network
+ifdown op
+ifup op"
+
+# 10. IPv6 带方括号的条目：主机名替换后端口保留
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=[2001:db8::2]
+network.op.exists=1
+network.op.uri=https://[2001:db8::1]:8443/g
+network.op.auto=1
+EOF
+run_helper apply-row op '[2001:db8::2]' 1 '[2001:db8::1]'
+assert_log "uci set network.op.uri=https://[2001:db8::2]:8443
+uci set network.op.auto=1
+uci set network.op.usergroup=g
+uci commit network
+ifdown op
+ifup op"
+
+# 11. apply-all：先规划再写入，端口/路径只换算一次（不能被自己刚写的 uri 带偏）
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2.com
+op.up=1
+network.op.exists=1
+network.op.uri=https://1.com:8443/group
+network.op.auto=1
+EOF
+run_helper apply-all
+assert_log "uci set network.op.uri=https://2.com:8443
+uci set network.op.auto=1
+uci set network.op.usergroup=group
+uci commit network
+ifdown op
+ifup op"
+
+# 12. 裸 IPv6（用户没写方括号）也要拼出合法 URI
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.servername_selected=2001:db8::2
+network.op.exists=1
+network.op.uri=https://[2001:db8::1]:8443/g
+network.op.auto=1
+EOF
+run_helper apply-row op '2001:db8::2' 1 '2001:db8::1'
+assert_log "uci set network.op.uri=https://[2001:db8::2]:8443
+uci set network.op.auto=1
+uci set network.op.usergroup=g
+uci commit network
+ifdown op
+ifup op"
+
+# 13. openconnect-ui 里的端口优先于 uri 里的旧端口
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.port=9443
+op.servername_selected=2.com
+network.op.exists=1
+network.op.uri=https://1.com:8443/g1
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com:9443
+uci set network.op.auto=1
+uci set network.op.usergroup=g1
+uci commit network
+ifdown op
+ifup op"
+
+# 14. openconnect-ui 里的用户组优先于 uri 路径
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.usergroup=hq
+op.servername_selected=2.com
+network.op.exists=1
+network.op.uri=https://1.com:8443/g1
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com:8443
+uci set network.op.auto=1
+uci set network.op.usergroup=hq
+uci commit network
+ifdown op
+ifup op"
+
+# 15. openconnect-ui 里显式写空 usergroup = 不用用户组，清掉 network 里的旧值
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.usergroup=
+op.servername_selected=2.com
+network.op.exists=1
+network.op.uri=https://1.com/g1
+network.op.usergroup=old
+network.op.auto=1
+EOF
+run_helper apply-row op 2.com 1 1.com
+assert_log "uci set network.op.uri=https://2.com
+uci set network.op.auto=1
+uci delete network.op.usergroup
+uci commit network
+ifdown op
+ifup op"
+
+# 16. 只有 port/usergroup、还没配服务器列表的 section：apply-all 不能动 network
+cat > "$STATE" <<'EOF'
+op.type=vpn
+op.enable=1
+op.port=8443
+op.usergroup=hq
+network.op.exists=1
+network.op.uri=https://1.com
+network.op.auto=1
+EOF
+run_helper apply-all
+assert_log "uci commit network"
 
 echo "server-switch helper tests passed"

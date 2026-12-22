@@ -234,10 +234,14 @@ cmd_set_certificates() { # <interface>，三份 PEM 从已 json_load 的 stdin �
 	json_get_var uk user_privatekey 2>/dev/null || uk=""
 	json_get_var ca ca_certificate  2>/dev/null || ca=""
 
+	# luci-proto-openconnect 的证书框是逐字段写的：改用户证书时只传
+	# (cert,'','')，另外两个是空串。所以空/缺省必须解释成"这一项不动"，
+	# 否则每粘一份 PEM 就会把另外两份删掉。清空文本框不再等于删除证书，
+	# 需要删除时直接 rm /etc/openconnect/*.pem。
 	mkdir -p "$CERT_DIR"
-	printf '%s' "$uc" | cert_write_pem "$CERT_DIR/user-cert-vpn-$interface.pem"
-	printf '%s' "$uk" | cert_write_pem "$CERT_DIR/user-key-vpn-$interface.pem"
-	printf '%s' "$ca" | cert_write_pem "$CERT_DIR/ca-vpn-$interface.pem"
+	[ -n "$uc" ] && printf '%s' "$uc" | cert_write_pem "$CERT_DIR/user-cert-vpn-$interface.pem"
+	[ -n "$uk" ] && printf '%s' "$uk" | cert_write_pem "$CERT_DIR/user-key-vpn-$interface.pem"
+	[ -n "$ca" ] && printf '%s' "$ca" | cert_write_pem "$CERT_DIR/ca-vpn-$interface.pem"
 
 	json_init
 	json_add_boolean ok 1
