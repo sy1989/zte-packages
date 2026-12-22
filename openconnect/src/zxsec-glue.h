@@ -77,4 +77,12 @@ void zx_dp_stop(struct openconnect_info *vpninfo);
  * 超出当前允许集合的 CPU 会被忽略；4 核若绑核用 2,3，避开中断/softirq。
  */
 
+/*
+ * RX 解密批量：单次 recvmmsg 数据报上限按 arena 槽数放大（取 arena 槽数/2，
+ * 最大 32；arena 不可用时 16），一次 SUBMIT_BATCH 解更多记录。重负载（连续密集到达）时若不足目标批大小，
+ * 最多等待 ZX_RX_COALESCE_US（默认 150us，0 关闭）把后续数据报并进同一批，
+ * 减少 IOCTL 与 SEC 中断；空闲/低负载不等待，不增加交互延迟。
+ * 调试旋钮：ZX_RX_DGRAM（1..32）、ZX_RX_TARGET_DGRAM（默认 8）。
+ */
+
 #endif

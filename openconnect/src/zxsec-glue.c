@@ -148,13 +148,26 @@ extern int oc_zxsec_gnutls_get_seq(void *session, uint64_t *read_seq,
 #endif
 	;
 
-#define RX_DGRAM 16            /* 每次 recvmmsg 收的数据报数（= 批量上限）*/
+#define RX_DGRAM_MAX 32        /* 数据报批量上限（数组大小；实际受 arena 槽数限制） */
+#define RX_DGRAM_DEF 16        /* 默认数据报批量（= 记录批量下限，arena 够时放大）*/
 #define RX_RECS  ZXREC_MAX_BATCH /* 展开后单批记录上限（= 硬件 max_batch） */
+
+/* RX 攒批：重负载（连续密集到达）时，单次 recvmmsg 往往只有 2-4 个数据报，
+ * 每个小批都要一次 SUBMIT_BATCH ioctl + SEC 中断/tasklet。在主循环已判定
+ * 为重负载后，若已收到数据报但不足目标数量，最多再等 coalesce 微秒把后续
+ * 到达的数据报并进同一批，减少批次与中断次数；空闲/低负载第一批不等待，
+ * 不给交互流量增加延迟。ZX_RX_COALESCE_US=0 关闭攒批。 */
+#define RX_COALESCE_US_DEF   150
+#define RX_COALESCE_US_MAX   5000
+#define RX_TARGET_DGRAM_DEF  8
+#define RX_HEAVY_GAP_US      5000   /* 距上次收包超过此值视为空闲，退出重负载 */
+#define RX_HEAVY_FAST_US     3000   /* 间隔小于此值视为连续密集到达 */
+#define RX_HEAVY_THRESH      2      /* 连续密集 N 次后才开始攒批 */
+#define RX_BUF   1700          /* > MTU；DTLS 数据报上限 */
 
 /* NPU 忙时 glue 层重试上限（record 层已先做 8×500us，这里兜底 4×2ms） */
 #define ZXSEC_GLUE_BUSY_RETRIES  4
 #define ZXSEC_GLUE_BUSY_USLEEP   2000
-#define RX_BUF   1700          /* > MTU；DTLS 数据报上限 */
 
 /* LuCI 遥测导出：每秒把方向计数与记录层统计写到 /var/run（tmp+rename 原子替换）。
  * rpcd 插件读这个文件给 luci-app-openconnect 的状态页。ZXSEC_STATS=1 可关。
@@ -309,10 +322,15 @@ struct zxsec_glue {
 	uint8_t *tls_agg;                  /* 上行攒批暂存（CSTP_AGGMAX） */
 
 	/* RX 批量缓存 */
-	uint8_t *rxbuf[RX_DGRAM];          /* recvmmsg 接收缓冲（每个数据报一块） */
+	uint8_t *rxbuf[RX_DGRAM_MAX];      /* recvmmsg 接收缓冲（每个数据报一块） */
 	uint8_t *tx_outbuf;                /* DTLS 批量封包输出（27KB，避免栈分配） */
-	struct iovec rxiov[RX_DGRAM];
-	struct mmsghdr rxmsg[RX_DGRAM];
+	struct iovec rxiov[RX_DGRAM_MAX];
+	struct mmsghdr rxmsg[RX_DGRAM_MAX];
+	int rx_dgram;                      /* 本次连接的数据报批量上限（≤RX_DGRAM_MAX） */
+	int rx_coalesce_us;                /* 重负载攒批等待上限（0=关闭） */
+	int rx_target_dgrams;              /* 攒批目标数据报数 */
+	int rx_heavy;                      /* 连续密集到达计数（判定重负载） */
+	long long rx_last_us;              /* 上次收包时间（µs） */
 	/* 数据报级 pending：一批展开超过 RX_RECS 时，把没解完的数据报
 	 * 留到下一轮，避免 recvmmsg 已收走的数据报被静默丢弃。 */
 	int dgram_n, dgram_off;
@@ -356,6 +374,14 @@ static long long zxsec_now_ms(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static long long zxsec_now_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
 /* 每 1000ms 一次。调用点在主循环阻塞/等待入口：单次开销一次 clock_gettime
@@ -679,18 +705,58 @@ void zxsec_glue_dtls_init(struct openconnect_info *vpninfo)
 	}
 	g_zx.rx_slot_size = slot_size;
 	/* RX_ARENA 要给同一数据报的第 2+ 条记录留独立槽（AAD 不能互相覆盖），
-	 * 至少需要 2*RX_DGRAM 个槽；不足就退回普通 rxbuf 拷贝路径。 */
+	 * 至少需要 2*RX_DGRAM_DEF 个槽；不足就退回普通 rxbuf 拷贝路径。
+	 * 槽数充足时把数据报批量放大（最大 RX_DGRAM_MAX）：并入同一批的
+	 * 数据报越多，一次 SUBMIT_BATCH 解的记录越多，IOCTL/SEC 中断越少。 */
 	if (g_zx.rx_arena && (!arena || slot_size < ZXREC_AAD_OFF + RX_BUF ||
-			      g_zx.rx_nslots < 2 * RX_DGRAM))
+			      g_zx.rx_nslots < 2 * RX_DGRAM_DEF))
 		g_zx.rx_arena = 0;
+	g_zx.rx_dgram = RX_DGRAM_DEF;
+	if (g_zx.rx_arena) {
+		uint32_t cap = g_zx.rx_nslots / 2;
+		const char *e = getenv("ZX_RX_DGRAM");
+
+		if (cap > RX_DGRAM_MAX)
+			cap = RX_DGRAM_MAX;
+		if (cap >= RX_DGRAM_DEF)
+			g_zx.rx_dgram = (int)cap;
+		if (e && *e) {
+			long v = strtol(e, NULL, 10);
+
+			if (v >= 1 && (uint32_t)v <= cap)
+				g_zx.rx_dgram = (int)v;
+		}
+	}
+	g_zx.rx_coalesce_us = RX_COALESCE_US_DEF;
+	g_zx.rx_target_dgrams = RX_TARGET_DGRAM_DEF;
+	{
+		const char *e = getenv("ZX_RX_COALESCE_US");
+
+		if (e && *e) {
+			long v = strtol(e, NULL, 10);
+
+			if (v < 0)
+				v = 0;
+			if (v > RX_COALESCE_US_MAX)
+				v = RX_COALESCE_US_MAX;
+			g_zx.rx_coalesce_us = (int)v;
+		}
+		e = getenv("ZX_RX_TARGET_DGRAM");
+		if (e && *e) {
+			long v = strtol(e, NULL, 10);
+
+			if (v >= 1 && v <= RX_DGRAM_MAX)
+				g_zx.rx_target_dgrams = (int)v;
+		}
+	}
 	if (!g_zx.rxbuf[0]) {
-		for (int i = 0; i < RX_DGRAM; i++)
+		for (int i = 0; i < RX_DGRAM_MAX; i++)
 			g_zx.rxbuf[i] = malloc(RX_BUF);
 	}
 	if (!g_zx.tx_outbuf)
 		g_zx.tx_outbuf = malloc(RX_RECS * RX_BUF);
 	memset(g_zx.rxmsg, 0, sizeof(g_zx.rxmsg));
-	for (int i = 0; i < RX_DGRAM; i++) {
+	for (int i = 0; i < RX_DGRAM_MAX; i++) {
 		/* RX_ARENA：数据报直接落到第 i 个槽的数据区，省掉 rxbuf→arena */
 		g_zx.rxiov[i].iov_base = g_zx.rx_arena
 			? arena + (size_t)i * slot_size + ZXREC_AAD_OFF
@@ -702,6 +768,12 @@ void zxsec_glue_dtls_init(struct openconnect_info *vpninfo)
 	g_zx.cached = 0;
 	g_zx.dgram_n = g_zx.dgram_off = 0;
 	g_zx.dgram_inner_off = 0;
+	g_zx.rx_heavy = 0;
+	g_zx.rx_last_us = 0;
+	vpn_progress(vpninfo, PRG_DEBUG,
+		     _("ZXSEC: DTLS rx batch: dgram=%d slots=%u arena=%d coalesce=%dus target=%d\n"),
+		     g_zx.rx_dgram, g_zx.rx_nslots, g_zx.rx_arena,
+		     g_zx.rx_coalesce_us, g_zx.rx_target_dgrams);
 	g_zx.enabled = 0;		/* 等 gate 检查 */
 	g_zx.dtls_key[0] = g_zx.dtls_key[1] = 0; /* 等库钩子送 key */
 	g_zx.dtls_tx_key = 0;
@@ -839,12 +911,12 @@ static int flatten_dtls(struct zxsec_glue *g)
 			} else {
 				/* 同报第 2+ 条：用数据槽区之外的独立槽 */
 				if (g->rx_extra_used >=
-				    (int)(g->rx_nslots - RX_DGRAM)) {
+				    (int)(g->rx_nslots - (uint32_t)g->rx_dgram)) {
 					g->dgram_off = i;
 					g->dgram_inner_off = off;
 					return out;
 				}
-				slot = (uint32_t)(RX_DGRAM + g->rx_extra_used)
+				slot = (uint32_t)(g->rx_dgram + g->rx_extra_used)
 				       * g->rx_slot_size;
 				g->rx_extra_used++;
 			}
@@ -861,6 +933,55 @@ static int flatten_dtls(struct zxsec_glue *g)
 	return out;
 }
 
+/* 收一批 DTLS 数据报（≤ g->rx_dgram）。先把内核队列里现有的数据报一次
+ * 收干净；若仍不足目标且处于重负载（最近连续密集到达），最多再等
+ * rx_coalesce_us 让后续数据报并进同一批，减少 SUBMIT_BATCH/中断次数。
+ * 空闲时的第一批不等待，不给交互流量增加延迟。返回数据报数，0=无数据。 */
+static int zx_rx_recv_batch(struct zxsec_glue *g, int fd)
+{
+	int total = 0;
+	long long deadline = 0;
+
+	while (total < g->rx_dgram) {
+		int got = recvmmsg(fd, g->rxmsg + total,
+				   (unsigned int)(g->rx_dgram - total),
+				   MSG_DONTWAIT, NULL);
+
+		if (got > 0) {
+			total += got;
+			continue;
+		}
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (total == 0)
+			return 0;	/* 空闲：不等待 */
+		if (!g->rx_coalesce_us || g->rx_heavy < RX_HEAVY_THRESH ||
+		    total >= g->rx_target_dgrams)
+			break;
+		{
+			struct pollfd pfd = { .fd = fd, .events = POLLIN };
+			struct timespec ts;
+			long long now = zxsec_now_us();
+			long long left;
+			int r;
+
+			if (!deadline)
+				deadline = now + g->rx_coalesce_us;
+			left = deadline - now;
+			if (left <= 0)
+				break;
+			ts.tv_sec = (time_t)(left / 1000000);
+			ts.tv_nsec = (long)((left % 1000000) * 1000);
+			r = ppoll(&pfd, 1, &ts, NULL);
+			if (r < 0 && errno == EINTR)
+				continue;
+			if (r <= 0)
+				break;	/* 超时：先解现有这批 */
+		}
+	}
+	return total;
+}
+
 /* 返回值：>0 = 记录长度（buf 已填 1B AC_PKT 类型 + 明文，与原版 ssl_nonblock_read
  *          的返回格式完全一致）；0 = 暂无数据；<0 = 错误（调用方重连） */
 int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
@@ -875,12 +996,24 @@ int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 		g->cached_off = 0;
 		/* 上一批未展开完的数据报优先处理，不重复收 */
 		if (g->dgram_off >= g->dgram_n) {
-			g->dgram_n = recvmmsg(vpninfo->dtls_fd, g->rxmsg,
-					      RX_DGRAM, MSG_DONTWAIT, NULL);
-			if (g->dgram_n <= 0) {
+			long long now_us = zxsec_now_us();
+			int got;
+
+			if (now_us - g->rx_last_us > RX_HEAVY_GAP_US)
+				g->rx_heavy = 0;
+			got = zx_rx_recv_batch(g, vpninfo->dtls_fd);
+			if (got <= 0) {
 				g->dgram_n = 0;
 				return 0;	/* EAGAIN / 无数据 */
 			}
+			g->dgram_n = got;
+			if (now_us - g->rx_last_us < RX_HEAVY_FAST_US) {
+				if (g->rx_heavy < 8)
+					g->rx_heavy++;
+			} else {
+				g->rx_heavy = 0;
+			}
+			g->rx_last_us = now_us;
 			g->dgram_off = 0;
 			g->dgram_inner_off = 0;
 			g->rx_extra_used = 0;
