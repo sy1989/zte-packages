@@ -2511,14 +2511,63 @@ static int zx_online_cpu_count(void)
 	return n > 0 ? (int)n : 1;
 }
 
-/* "2" / "2,3" 形式；只在调用线程上生效（sched_setaffinity(0)）。
- * 配置里的 CPU 若不在当前允许集合内（例如 2 核机照搬了 4 核机的
- * "2,3"）则丢弃；交集为空时保持原亲和性不动。 */
-static void zx_tw_set_affinity(const char *envname)
+/* 进程初始允许的 CPU 数（在任何绑核之前采样）：4 核机取 4、2 核机取 2，
+ * 也尊重 taskset/cpuset 限制。 */
+static int zx_cpu_budget(void)
+{
+	static int n = -1;
+
+	if (n < 0) {
+		cpu_set_t set;
+
+		CPU_ZERO(&set);
+		if (sched_getaffinity(0, sizeof(set), &set) == 0 &&
+		    CPU_COUNT(&set) > 0)
+			n = CPU_COUNT(&set);
+		else
+			n = zx_online_cpu_count();
+	}
+	return n;
+}
+
+/* 绑核默认值：各线程可按环境变量单独覆盖；ZX_AFFINITY=0 关闭默认值。
+ * 4 核实测 main=2、tunwriter=3、tx=1 + SEC 中断跟随 CPU2 最优（下行
+ * 245 -> 310 Mbit/s）。2 核不默认绑核：实测固定绑主线程收益不稳定
+ * （RX 队列落到主线程所在核时会掉速），仍可用环境变量手动指定。
+ * 其他核数保持不绑核。 */
+static const char *zx_affinity_spec(const char *envname)
 {
 	const char *s = getenv(envname);
+	const char *e;
+	int n;
+
+	if (s && *s)
+		return s;
+	e = getenv("ZX_AFFINITY");
+	if (e && e[0] == '0' && e[1] == '\0')
+		return NULL;
+	n = zx_cpu_budget();
+	if (n == 4) {
+		if (!strcmp(envname, "ZX_MAIN_CPU"))
+			return "2";
+		if (!strcmp(envname, "ZX_TUN_WRITER_CPU"))
+			return "3";
+		if (!strcmp(envname, "ZX_TX_THREAD_CPU"))
+			return "1";
+	}
+	return NULL;
+}
+
+/* "2" / "2,3" 形式；只在调用线程上生效（sched_setaffinity(0)）。
+ * 不能与当前线程的亲和性取交集：父线程若已按 ZX_MAIN_CPU 绑到单核，
+ * 之后创建的子线程会继承该单核掩码，导致子线程自己的配置与掩码交集为空
+ * 而被忽略、所有线程挤在同一核上。内核会按 cpuset/在线核自动求交，
+ * 掩码里没有可用 CPU 时返回 EINVAL 且不改动原亲和性，因此直接提交即可。 */
+static void zx_tw_set_affinity(const char *envname)
+{
+	const char *s = zx_affinity_spec(envname);
 	char buf[64];
-	cpu_set_t set, cur;
+	cpu_set_t set;
 	char *tok, *save = NULL;
 	int cpu;
 
@@ -2535,13 +2584,59 @@ static void zx_tw_set_affinity(const char *envname)
 	}
 	if (CPU_COUNT(&set) == 0)
 		return;
-	if (sched_getaffinity(0, sizeof(cur), &cur) == 0) {
-		for (cpu = 0; cpu < CPU_SETSIZE; cpu++)
-			if (CPU_ISSET(cpu, &set) && !CPU_ISSET(cpu, &cur))
-				CPU_CLR(cpu, &set);
+	(void)sched_setaffinity(0, sizeof(set), &set);
+}
+
+/* 主线程有绑核配置（显式 ZX_MAIN_CPU 或 4 核默认）时，默认把 SEC 完成
+ * 中断（zx279133-ipsec-pd0）也绑到主线程同一组 CPU：主线程在 SUBMIT_BATCH
+ * ioctl 里等完成，中断在别的核每次都要跨核 IPI 唤醒；实测 4 核下行从
+ * ~282 提升到 ~310 Mbit/s（未跟随中断时）。
+ * ZX_SEC_IRQ_FOLLOW=0 可关闭；找不到中断或写失败时静默跳过。 */
+static void zx_sec_irq_follow_main(struct openconnect_info *vpninfo)
+{
+	const char *cpu = zx_affinity_spec("ZX_MAIN_CPU");
+	const char *en = getenv("ZX_SEC_IRQ_FOLLOW");
+	FILE *f;
+	char line[512], path[64];
+	int irq = -1;
+
+	if (!cpu || !*cpu)
+		return;
+	if (en && en[0] == '0' && en[1] == '\0')
+		return;
+	f = fopen("/proc/interrupts", "r");
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		char *colon;
+
+		if (!strstr(line, "zx279133-ipsec-pd0"))
+			continue;
+		colon = strchr(line, ':');
+		if (!colon)
+			continue;
+		*colon = '\0';
+		irq = atoi(line);
+		break;
 	}
-	if (CPU_COUNT(&set) > 0)
-		(void)sched_setaffinity(0, sizeof(set), &set);
+	fclose(f);
+	if (irq < 0)
+		return;
+	snprintf(path, sizeof(path), "/proc/irq/%d/smp_affinity_list", irq);
+	f = fopen(path, "w");
+	if (!f) {
+		if (vpninfo)
+			vpn_progress(vpninfo, PRG_DEBUG,
+				     _("ZXSEC: cannot bind SEC irq %d to CPU %s: %s\n"),
+				     irq, cpu, strerror(errno));
+		return;
+	}
+	fputs(cpu, f);
+	fclose(f);
+	if (vpninfo)
+		vpn_progress(vpninfo, PRG_INFO,
+			     _("ZXSEC: SEC irq %d bound to CPU %s\n"),
+			     irq, cpu);
 }
 
 static void *zx_tunwriter_fn(void *arg)
@@ -2665,8 +2760,6 @@ int zx_tunwriter_start(struct openconnect_info *vpninfo)
 	tw->done_pkts = tw->done_bytes = tw->drop_pkts = 0;
 	tw->fd = vpninfo->tun_fd;
 	pthread_mutex_unlock(&tw->lock);
-
-	zx_tw_set_affinity("ZX_MAIN_CPU");
 
 	if (pthread_create(&tw->tid, NULL, zx_tunwriter_fn, tw)) {
 		vpn_progress(vpninfo, PRG_ERR,
@@ -3144,6 +3237,16 @@ static int zx_txworker_handoff(struct openconnect_info *vpninfo)
 /* 数据面工作线程统一生命周期（主循环 tun up 后启动 / 退出前停止）。 */
 void zx_dp_start(struct openconnect_info *vpninfo)
 {
+	static int aff_init;
+
+	/* 只在首次启动时绑主线程与 SEC 中断：zx_dp_start 在数据面循环里
+	 * 反复调用，重复写 /proc/irq 会白白吃掉大量系统调用开销。 */
+	if (!aff_init) {
+		aff_init = 1;
+		(void)zx_cpu_budget();
+		zx_tw_set_affinity("ZX_MAIN_CPU");
+		zx_sec_irq_follow_main(vpninfo);
+	}
 	zx_tunwriter_start(vpninfo);
 	zx_txworker_start(vpninfo);
 }

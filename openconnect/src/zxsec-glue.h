@@ -55,7 +55,12 @@ int  zxsec_cstp_write_wait(struct openconnect_info *vpninfo, void *buf, int len)
  * free_queue、把 rx 统计累加回 vpninfo->stats。写线程本身不碰 vpninfo
  * 的队列和统计，避免与主循环竞争。
  * 可选绑核：ZX_MAIN_CPU（主线程）、ZX_TUN_WRITER_CPU（写线程），
- * 形如 "2" 或 "2,3"；默认不绑核。超出当前允许集合的 CPU 会被忽略。
+ * 形如 "2" 或 "2,3"；4 核默认自动绑核（ZX_AFFINITY=0 关闭默认值）：
+ * main=2 / tunwriter=3 / txcrypt=1 且 SEC 完成中断跟随主线程 CPU；
+ * 2 核默认不绑核（固定绑核收益不稳定，可用环境变量手动指定）。
+ * 各线程按自己的值独立设置（子线程不受主线程掩码限制）；掩码由内核按
+ * 在线/允许 CPU 求交，全部无效时保持原亲和性。ZX_SEC_IRQ_FOLLOW=0 关闭
+ * SEC 中断跟随。
  */
 int  zx_tunwriter_enabled(void);
 int  zx_tunwriter_start(struct openconnect_info *vpninfo);
@@ -74,7 +79,8 @@ void zx_dp_stop(struct openconnect_info *vpninfo);
  * 默认按系统在线 CPU 数自适应：>2 核开启（4 核 133），<=2 核关闭
  * （2 核上线程调度竞争抵消收益，只保留 tun 写线程）；可用
  * ZX_TX_THREAD=1/0 强制开启/关闭。可选绑核 ZX_TX_THREAD_CPU，
- * 超出当前允许集合的 CPU 会被忽略；4 核若绑核用 2,3，避开中断/softirq。
+ * 4 核默认 main=2、tunwriter=3、tx=1（避开 0/1 中断/softirq 核，
+ * SEC 中断跟随主线程 CPU=2）实测下行 245->310 Mbit/s。
  */
 
 /*
