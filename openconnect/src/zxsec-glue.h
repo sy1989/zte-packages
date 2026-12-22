@@ -21,7 +21,9 @@ void oc_zxsec_gnutls13_on_keys(void *session, int is_write,
 int  zxsec_glue_available(void);
 void zxsec_glue_dtls_init(struct openconnect_info *vpninfo);
 void zxsec_glue_dtls_check(struct openconnect_info *vpninfo);
+void zxsec_glue_dtls_activate(struct openconnect_info *vpninfo);
 void zxsec_glue_dtls_disable(void);
+void zxsec_rx_drain_wake(void);
 int  zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 		     int maxlen);
 int  zxsec_dtls_write(struct openconnect_info *vpninfo, void *buf, int len);
@@ -54,10 +56,13 @@ int  zxsec_cstp_write_wait(struct openconnect_info *vpninfo, void *buf, int len)
  * 主线程在 tun_mainloop() 里 pump：移交待写包、把已写完的 pkt 回收到
  * free_queue、把 rx 统计累加回 vpninfo->stats。写线程本身不碰 vpninfo
  * 的队列和统计，避免与主循环竞争。
- * 可选绑核：ZX_MAIN_CPU（主线程）、ZX_TUN_WRITER_CPU（写线程），
+ * 可选绑核：ZX_MAIN_CPU（主线程）、ZX_TUN_WRITER_CPU（写线程）、
+ * ZX_TX_THREAD_CPU（DTLS TX 线程）、ZX_RX_THREAD_CPU（DTLS RX 线程），
  * 形如 "2" 或 "2,3"；4 核默认自动绑核（ZX_AFFINITY=0 关闭默认值）：
- * main=2 / tunwriter=3 / txcrypt=1 且 SEC 完成中断跟随主线程 CPU；
- * 2 核默认不绑核（固定绑核收益不稳定，可用环境变量手动指定）。
+ * 启用 RX 线程时 main=0 / tunwriter=3 / txcrypt=1 / rxcrypt=2，SEC
+ * 完成中断跟随 RX 解密线程（未启用 RX 线程时 main=2 / tunwriter=3 /
+ * txcrypt=1，跟随主线程 CPU）；2 核默认不绑核（固定绑核收益不稳定，
+ * 可用环境变量手动指定）。
  * 各线程按自己的值独立设置（子线程不受主线程掩码限制）；掩码由内核按
  * 在线/允许 CPU 求交，全部无效时保持原亲和性。ZX_SEC_IRQ_FOLLOW=0 关闭
  * SEC 中断跟随。
@@ -68,15 +73,27 @@ void zx_tunwriter_stop(struct openconnect_info *vpninfo);
 void zx_tunwriter_pump(struct openconnect_info *vpninfo);
 int  zx_tunwriter_active(void);
 
-/* 数据面工作线程组（tun 写线程 + DTLS TX 线程）的启动/停止，主循环调用。 */
+/* 数据面工作线程组（tun 写线程 + DTLS TX 线程 + DTLS RX 线程）的
+ * 启动/停止，主循环调用。 */
 void zx_dp_start(struct openconnect_info *vpninfo);
 void zx_dp_stop(struct openconnect_info *vpninfo);
+
+/*
+ * DTLS RX 线程：recvmmsg + flatten + SUBMIT_BATCH + 从 WC arena 拷明文
+ * 全部挪到独立线程（rxcrypt），结果放进环形缓冲；主线程只从环里取
+ * 已解密记录（普通内存 memcpy ~0.3us vs arena ~9us），通过唤醒管道
+ * 挂到主循环 epoll/select。中断跟随（ZX_SEC_IRQ_FOLLOW）在启用该线程
+ * 时改跟 RX 线程 CPU（SUBMIT_BATCH 等待者）。
+ * 默认与 TX 线程一致：>2 核开启，<=2 核关闭；ZX_RX_THREAD=1/0 强制，
+ * ZX_RX_THREAD_CPU 指定绑核（4 核默认 "2"，main 随之改绑到 "0"）。握手/重连期间线程暂停，
+ * 由 zxsec_glue_dtls_disable()/init() 暂停、activate() 恢复。
+ */
 
 /*
  * DTLS TX 线程：outgoing_queue 的 pack 的 seal+sendmmsg 挪到独立线程，
  * 使用独立 zxsec_rl（dtls_tx_rl），与主线程 RX 解密并行。控制包仍走
  * zxsec_dtls_write()，用 lock 保序。
- * 默认按系统在线 CPU 数自适应：>2 核开启（4 核 133），<=2 核关闭
+ * 默认按系统允许 CPU 数自适应：>2 核开启（4 核 133），<=2 核关闭
  * （2 核上线程调度竞争抵消收益，只保留 tun 写线程）；可用
  * ZX_TX_THREAD=1/0 强制开启/关闭。可选绑核 ZX_TX_THREAD_CPU，
  * 4 核默认 main=2、tunwriter=3、tx=1（避开 0/1 中断/softirq 核，

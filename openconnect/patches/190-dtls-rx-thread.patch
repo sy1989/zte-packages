@@ -1,0 +1,74 @@
+--- a/gnutls-dtls.c
++++ b/gnutls-dtls.c
+@@ -523,7 +523,7 @@
+ 
+ 		vpninfo->dtls_state = DTLS_CONNECTED;
+ 		zxsec_glue_dtls_check(vpninfo);
+-		vpninfo->zxsec_dtls_active = zxsec_glue_available();
++		zxsec_glue_dtls_activate(vpninfo);
+ 		str = get_gnutls_cipher(vpninfo->dtls_ssl);
+ 		if (str) {
+ 			const char *c;
+--- a/library.c
++++ b/library.c
+@@ -82,7 +82,7 @@
+ 	init_pkt_queue(&vpninfo->tcp_control_queue);
+ 	vpninfo->dtls_tos_current = 0;
+ 	vpninfo->dtls_pass_tos = 0;
+-	vpninfo->ssl_fd = vpninfo->dtls_fd = -1;
++	vpninfo->ssl_fd = vpninfo->dtls_fd = vpninfo->zxrx_fd = -1;
+ 	vpninfo->cmd_fd = vpninfo->cmd_fd_write = -1;
+ 	vpninfo->tncc_fd = -1;
+ 	vpninfo->cert_expire_warning = 60 * 86400;
+--- a/mainloop.c
++++ b/mainloop.c
+@@ -360,6 +360,7 @@
+ 				update_epoll_fd(vpninfo, ssl);
+ 				update_epoll_fd(vpninfo, cmd);
+ 				update_epoll_fd(vpninfo, dtls);
++				update_epoll_fd(vpninfo, zxrx);
+ #ifdef HAVE_VHOST
+ 				update_epoll_fd(vpninfo, vhost_call);
+ #endif
+@@ -387,6 +388,10 @@
+ 						tcp_r = 1;
+ 					else if (evs[nfds].data.fd == vpninfo->dtls_fd)
+ 						udp_r = 1;
++					else if (evs[nfds].data.fd == vpninfo->zxrx_fd) {
++						zxsec_rx_drain_wake();
++						udp_r = 1;
++					}
+ #ifdef HAVE_VHOST
+ 					else if (evs[nfds].data.fd == vpninfo->vhost_call_fd)
+ 						vhost_r = 1;
+@@ -417,6 +422,11 @@
+ 			tun_r = FD_ISSET(vpninfo->tun_fd, &rfds);
+ 		if (vpninfo->dtls_fd >= 0)
+ 			udp_r = FD_ISSET(vpninfo->dtls_fd, &rfds);
++		if (vpninfo->zxrx_fd >= 0 &&
++		    FD_ISSET(vpninfo->zxrx_fd, &rfds)) {
++			zxsec_rx_drain_wake();
++			udp_r = 1;
++		}
+ 		if (vpninfo->ssl_fd >= 0)
+ 			tcp_r = FD_ISSET(vpninfo->ssl_fd, &rfds);
+ #endif
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -716,7 +716,7 @@
+ #ifdef HAVE_EPOLL
+ 	int epoll_fd;
+ 	int epoll_update;
+-	uint32_t tun_epoll, ssl_epoll, dtls_epoll, cmd_epoll;
++	uint32_t tun_epoll, ssl_epoll, dtls_epoll, cmd_epoll, zxrx_epoll;
+ #ifdef HAVE_VHOST
+ 	uint32_t vhost_call_epoll;
+ #endif
+@@ -746,6 +746,7 @@
+ #endif
+ 	int ssl_fd;
+ 	int dtls_fd;
++	int zxrx_fd;		/* ZXSEC RX 线程 -> 主循环的唤醒管道读端 */
+ 	/* ZXSEC 批量记录层 */
+ 	int zxsec_dtls_active;
+ 
