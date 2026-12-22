@@ -1734,15 +1734,20 @@ static int ktls_cstp_write(struct zxsec_glue *g,
 /* 返回约定与 ssl_nonblock_read 一致：>0 字节数；0 = 连接结束；
  * -EAGAIN = 暂无数据（调用方决定等还是当 0）；<0 其他错误。
  *
- * 批量策略：拿到第一条完整记录后先不急着解密，继续非阻塞读把 socket
- * 里已经到达的记录全部抽进 rxbuf，攒到 ZXREC_MAX_BATCH 条或读到 EAGAIN
- * 才发一次 SUBMIT_BATCH。对端没数据时第一次 top-up 就 EAGAIN，所以不会
- * 增加延迟（只是把“立刻到达的”数据合并成一批）。 */
+ * 批量策略：上限固定 64（rl->max_batch），但每批条数 n 由积压量决定——
+ * 拿到第一条完整记录后先不急着解密，继续非阻塞读把 socket 里已经到达的
+ * 记录抽进 rxbuf，攒到 maxb 条或读到 EAGAIN 才发一次 SUBMIT_BATCH。
+ * 对端没数据时第一次 top-up 就 EAGAIN，所以不会增加延迟（只是把“立刻
+ * 到达的”数据合并成一批）；忙时积压多少就提交多少，最多 64。 */
 int zxsec_cstp_read(struct openconnect_info *vpninfo, void *buf, int maxlen)
 {
 	struct zxsec_glue *g = &g_zx;
 	int dbg = g->dbg;
 	int drained = 0;	/* 已经试过 top-up 且 socket 里确实没数据了 */
+	int maxb = (int)zxsec_rl_max_batch(g->tls_rl);
+
+	if (maxb < 1)
+		maxb = ZXREC_MAX_BATCH;
 
 	if (maxlen <= 0)
 		return 0;
@@ -1783,7 +1788,7 @@ have_plain:
 		if (g->tls_rxlen >= ZXREC_TLS_HDR_LEN) {
 			zxsec_rl_stream_parse(g->tls_rxbuf + g->tls_rxoff,
 					      g->tls_rxlen, recs, &nrecs,
-					      types, &consumed);
+					      types, &consumed, maxb);
 
 			if (nrecs > 0 && !g->tls13 && types[0] != 0x17) {
 				/* alert 当成对端关闭；renegotiation 不支持。
@@ -1795,8 +1800,9 @@ have_plain:
 				return types[0] == 0x15 ? 0 : -EIO;
 			}
 
-			if (nrecs > 0 && !drained && nrecs < ZXREC_MAX_BATCH) {
-				/* 还装得下一批：先把已到达的数据抽干再解密 */
+			if (nrecs > 0 && !drained && nrecs < maxb) {
+				/* 还装得下一批：先把已到达的数据抽干再解密，
+				 * n 由当前积压量决定，上限才是 maxb */
 				int f = cstp_fill(g, vpninfo);
 
 				if (f > 0)

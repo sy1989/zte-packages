@@ -2,7 +2,7 @@
  * zxsec-record.h - openconnect 批量记录层（路线 2 + 路径 A 直连 ioctl）
  *
  * 角色：openconnect 数据面（DTLS/CSTP）自管的 TLS1.2 / DTLS1.2 AES-GCM
- * 记录编解码器，底层走 /dev/zx279133-sec 的 SUBMIT_BATCH ioctl（≤16 条
+ * 记录编解码器，底层走 /dev/zx279133-sec 的 SUBMIT_BATCH ioctl（≤64 条
  * 记录一次提交，arena mmap 零中间层）。
  *
  * 密码学约定（OpenSSL 3.5.7 源码实证，见 设计文档.md 1.4 节）：
@@ -23,7 +23,7 @@
 #include <sys/uio.h>
 
 #define ZXREC_MAX_BATCH   64   /* 编译期上限（= 驱动 ZX_SEC_MAX_BATCH）*/
-#define ZXREC_DEF_BATCH   16   /* 默认批深；ZXREC_BATCH 可放大到 ZXREC_MAX_BATCH */
+#define ZXREC_DEF_BATCH   64   /* 默认上限固定 64；ZXREC_BATCH 仅供调试下调 */
 #define ZXREC_TAG_LEN     16
 #define ZXREC_SALT_LEN    4
 #define ZXREC_EXPLICIT_IV_LEN 8   /* TLS/DTLS 1.2 AEAD 记录体内的显式 nonce */
@@ -53,6 +53,8 @@ void zxsec_rl_close(struct zxsec_rl *rl);
 /* 取 arena 基址与槽步长；供 recvmmsg 直接收到槽内。 */
 uint8_t *zxsec_rl_arena(struct zxsec_rl *rl, uint32_t *slot_size);
 uint32_t zxsec_rl_nslots(struct zxsec_rl *rl);
+/* 当前生效的批深上限（已按驱动 max_batch clamp），供 glue 层攒批时使用。 */
+uint32_t zxsec_rl_max_batch(struct zxsec_rl *rl);
 
 /*
  * 安装记录密钥（来自 libssl t1_enc.c 钩子 oc_zxsec_on_keys）。
@@ -147,11 +149,12 @@ int zxsec_rl_open_tls_va(struct zxsec_rl *rl,
                          uint8_t *types);
 
 /* 从连续缓冲里解析出完整记录（含头），返回消耗的字节数；
- * recs[i] 指向记录头起始。rec_n 上限 ZXREC_MAX_BATCH。
+ * recs[i] 指向记录头起始。最多解析 max_recs 条（调用方传运行时批深上限，
+ * 内部再 clamp 到 ZXREC_MAX_BATCH），保证与 open_tls 的 n 校验一致。
  * 遇到非 0x17 记录也照常返回（调用方决定怎么处理）。 */
 int zxsec_rl_stream_parse(const uint8_t *buf, size_t len,
                           struct iovec *recs, int *n_recs,
-                          uint8_t *types, size_t *consumed);
+                          uint8_t *types, size_t *consumed, int max_recs);
 
 /* 调试统计 */
 void zxsec_rl_stats(struct zxsec_rl *rl, unsigned long *seal_ops,

@@ -546,15 +546,24 @@ ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩�
   缓存，热路径不再逐包 `getenv`；软件 tag 开关仍可用
   `zxsec_rl_set_sw_tag()` 在运行时切换。
 
-### 批深度：`ZXREC_BATCH`（默认 16，上限 64）
+### 批深度：上限固定 64，每批 n 由积压量决定
 
-驱动侧 `max_batch` 上报就是 64，`ZX_SEC_MAX_BATCH` 也是 64，所以放大批深
-不需要改驱动。用户态原来卡在两个地方：`ZXREC_MAX_BATCH` 写死 16，以及
-`nslots = arena_size / slot_size = 1 MiB / 64 KiB = 16`。
+驱动侧 `max_batch` 上报就是 64，`ZX_SEC_MAX_BATCH` 也是 64，不需要改驱动。
+用户态批深上限现在**固定 64**（`ZXREC_DEF_BATCH = ZXREC_MAX_BATCH`），只受
+驱动上报的 `max_batch` clamp（老内核若报更小值会遵从，避免 `SUBMIT_BATCH`
+被拒）。`ZXREC_BATCH` 保留为调试用的**下调**旋钮，不再是默认 16。
 
-`ZXREC_BATCH=64` 时槽步长按 `arena_size / max_batch` 收紧到 16 KiB，1 MiB
-arena 正好 64 槽。槽步长只是用户态的布局约定，驱动只校验
-`data_off + span <= arena_size`，不看步长。
+实际每批提交的条数 n 由 glue 层按 socket 积压量决定：`cstp_read()` 解析出
+rxbuf 里已到达的记录后，若未满且未读空则继续 top-up 直到 EAGAIN 或 64 条。
+空闲时只提交 1 条、不额外等待，忙时积压多少提交多少。
+`zxsec_rl_stream_parse()` 的解析上限跟随运行时 `rl->max_batch`（经
+`zxsec_rl_max_batch()` 取用），与 `open_tls` 的 `n <= max_batch` 校验一致——
+旧代码 parse 到 64、校验却按 16，突发 >16 条会整批 `-EINVAL` 被当成解密
+失败断线，现已消除。
+
+槽步长按 `arena_size / max_batch` 收紧到 16 KiB，1 MiB arena 正好 64 槽。
+槽步长只是用户态的布局约定，驱动只校验 `data_off + span <= arena_size`，
+不看步长。
 
 代价：单 op 上限从 65280 降到 **16240**（16 KiB − AAD 128 − tag 16）。CSTP
 帧 ≤ MTU 碰不到，但满尺寸 TLS 记录是 16384 明文 + 1 类型 + 16 tag = 16401，
@@ -568,8 +577,10 @@ WC**，所以这里刻意停在 1 MiB。
 会用到第 63 槽，实际不会触发。
 
 收益预期：批上限是「允许」不是「攒批」。30 Mbps 下 CSTP 大约每 400 µs 一条
-记录，一次 `read()` 通常只有 1–3 条，稳态批深远小于 16，放大到 64 只在突发
-时减少 ioctl 次数。要真正吃满必须主动 top-up 等数据，那会增加延迟，不做。
+记录，一次 `read()` 通常只有 1–3 条，稳态 n 远小于 64；top-up 只合并「已经
+到达」的记录，不主动等待，所以不增加延迟。上限 64 的价值在于突发/高速率时
+一次 SUBMIT_BATCH 吃掉整批，减少 ioctl 次数。要稳态吃满 64 必须主动 spin
+等数据（内核侧 `sec_spin_us`），那是用延迟换吞吐，用户态刻意不做。
 
 - 四项都只减少用户态 `memcpy`，不改变线上格式，也不碰 `SUBMIT_BATCH` 的次数；
   验证方式仍是 30Mbps 定速 A/B + `pd1_hw_fifo.enq` + 双后端编译。
