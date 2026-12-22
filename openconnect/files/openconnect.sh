@@ -82,6 +82,22 @@ proto_openconnect_setup() {
 
 	logger -t openconnect "initializing..."
 
+	# restart 时 proto_kill_command 只异步发 SIGINT，旧 openconnect 的
+	# vpnc-script disconnect 可能慢半拍把同名 tun down 掉，导致新连接写 tun
+	# 返回 EIO ("Failed to write incoming packet: I/O error")。等旧进程与旧
+	# tun 都清干净再启动；硬超时 5 秒，超时也继续启动，绝不卡住 netifd。
+	local tries=5
+	while [ "$tries" -gt 0 ]; do
+		pidof openconnect >/dev/null 2>&1 || \
+			ip link show "$ifname" >/dev/null 2>&1 || break
+		sleep 1
+		tries=$((tries - 1))
+	done
+	[ "$tries" -eq 0 ] && \
+		(pidof openconnect >/dev/null 2>&1 || \
+		 ip link show "$ifname" >/dev/null 2>&1) && \
+		logger -t openconnect "teardown wait timed out, continuing anyway"
+
 	[ -n "$interface" ] && {
 		local trials=5
 
