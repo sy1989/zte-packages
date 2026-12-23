@@ -229,12 +229,6 @@ static const char *zxsec_stats_path(void)
 #define CSTP_MAX_PLAIN 16384
 #define CSTP_RXBUF  (64 * 1024)
 
-/* CSTP 解密工作线程：把 main 的 SEC SUBMIT_BATCH + WC arena 明文拷贝
- * 挪到独立核，与 main 的 read(ssl_fd) 重叠。双槽 FIFO 在途，密文与明文
- * 都由槽自包含（普通内存 memcpy 替代 arena 拷贝）；CSTP 帧头/控制面/
- * 背压仍由 main 按原语义处理。ZX_CSTP_WORKER=0 回退原同步路径。 */
-#define ZX_CW_SLOTS 2
-
 /*
  * USER_PTR_DATA：接收缓冲区换成 hugetlb，让驱动 pin 之后硬件直接读写它，
  * 省掉“read() 到用户缓冲 → memcpy 到 arena”里的那一次拷贝。
@@ -353,7 +347,6 @@ struct zxsec_glue {
 	size_t tls_rxoff, tls_rxlen;
 	uint8_t *tls_plbuf;
 	int tls_pl_n, tls_pl_idx;                       /* 已解密的记录队列 */
-	uint8_t tls_pl_types[ZXREC_MAX_BATCH];          /* 解密后的真实记录类型 */
 	size_t tls_pl_off[ZXREC_MAX_BATCH];
 	size_t tls_pl_len[ZXREC_MAX_BATCH];
 	size_t tls_pl_pos[ZXREC_MAX_BATCH];
@@ -416,8 +409,6 @@ static int zx_txworker_ready(const struct zxsec_glue *g);
 static int zx_txworker_handoff(struct openconnect_info *vpninfo);
 
 int zx_tunwriter_enabled(void);
-static int zx_cpu_budget(void);
-static void zx_tw_set_affinity(const char *envname);
 
 static int zx_rxthread_enabled(void);
 static int zx_rx_direct_enabled(void);
@@ -463,37 +454,6 @@ static struct zx_rxworker g_rxw = {
 	.wake_rd = -1, .wake_wr = -1,
 	.maxq = ZX_RX_DIRECT_MAXQ_DEF,
 };
-
-/* CSTP 解密线程槽：state 0=FREE 1=RAW(待解密) 2=DONE(明文就绪) 3=HELD(主线程消费中)。
- * 严格 FIFO：main 只在 head 为 DONE 时取明文，worker 只处理 head 为 RAW 的槽。 */
-struct zx_cw_slot {
-	int state, err, nrecs;
-	uint8_t types[ZXREC_MAX_BATCH];
-	struct iovec recs[ZXREC_MAX_BATCH];
-	int outlen[ZXREC_MAX_BATCH];
-	size_t outoff[ZXREC_MAX_BATCH];
-	uint8_t *cipher, *plain;
-	size_t cap;
-};
-
-struct zx_cw {
-	pthread_mutex_t lock;
-	pthread_cond_t cond;
-	pthread_t tid;
-	int started, quit, enabled;
-	struct zx_cw_slot q[ZX_CW_SLOTS];
-	int head, tail, count;
-	unsigned long long batches, recs, bytes;
-};
-
-static struct zx_cw g_cw = {
-	.lock = PTHREAD_MUTEX_INITIALIZER,
-	.cond = PTHREAD_COND_INITIALIZER,
-};
-
-static int zx_cw_enabled(void);
-static void zx_cw_start(struct openconnect_info *vpninfo);
-static void zx_cw_stop(void);
 
 /* ---------------- LuCI 遥测导出 ---------------- */
 
@@ -1812,7 +1772,7 @@ void zxsec_glue_tls_bind(struct openconnect_info *vpninfo)
 	if (!ssl || getenv("ZXSEC_DISABLE"))
 		return;
 
-	g_zx.userptr = zx_cw_enabled() ? 0 : zxrec_env_on("ZXSEC_USERPTR");
+	g_zx.userptr = zxrec_env_on("ZXSEC_USERPTR");
 	g_zx.userptr_ok = 0;
 	if (g_zx.userptr && !zxsec_userptr_supported()) {
 		/* 内核没有这个 UAPI：不报错，静默退回 arena，功能不受影响 */
@@ -2233,301 +2193,11 @@ static int ktls_cstp_write(struct zxsec_glue *g,
  * 记录抽进 rxbuf，攒到 maxb 条或读到 EAGAIN 才发一次 SUBMIT_BATCH。
  * 对端没数据时第一次 top-up 就 EAGAIN，所以不会增加延迟（只是把“立刻
  * 到达的”数据合并成一批）；忙时积压多少就提交多少，最多 64。 */
-/* CSTP 解密线程：与主线程构成两级流水线，把 SEC ioctl 等待和
- * WC arena 明文拷贝挪出 main，与 main 的 read(ssl_fd) 重叠。 */
-static int zx_cw_enabled(void)
-{
-	static int cached = -1;
-
-	if (cached < 0) {
-		const char *e = getenv("ZX_CSTP_WORKER");
-
-		if (e && e[0] == '0' && e[1] == '\0')
-			cached = 0;
-		else if (e && e[0] == '1' && e[1] == '\0')
-			cached = 1;
-		else
-			cached = zx_cpu_budget() > 2 &&
-				 zx_tunwriter_enabled();
-	}
-	return cached;
-}
-
-static void *zx_cw_fn(void *arg)
-{
-	struct zx_cw *cw = arg;
-	struct zxsec_glue *g = &g_zx;
-
-	prctl(PR_SET_NAME, "cstpcrypt", 0, 0, 0);
-	zx_tw_set_affinity("ZX_CSTP_WORKER_CPU");
-
-	for (;;) {
-		struct zx_cw_slot *s;
-		struct iovec out[ZXREC_MAX_BATCH];
-		int outlen[ZXREC_MAX_BATCH];
-		uint8_t outtypes[ZXREC_MAX_BATCH];
-		size_t off = 0;
-		int r = -EIO, i, busy;
-
-		pthread_mutex_lock(&cw->lock);
-		while (!cw->quit &&
-		       (cw->count == 0 || cw->q[cw->head].state != 1))
-			pthread_cond_wait(&cw->cond, &cw->lock);
-		if (cw->quit && (cw->count == 0 || cw->q[cw->head].state != 1)) {
-			pthread_mutex_unlock(&cw->lock);
-			break;
-		}
-		s = &cw->q[cw->head];
-		pthread_mutex_unlock(&cw->lock);
-
-		for (busy = 0; busy < ZXSEC_GLUE_BUSY_RETRIES; busy++) {
-			r = zxsec_rl_open_tls(g->tls_rl, s->recs, s->nrecs,
-					      out, outlen, outtypes);
-			if (r != -EBUSY)
-				break;
-			g->st_cstp_busy++;
-			usleep(ZXSEC_GLUE_BUSY_USLEEP);
-		}
-		if (!r) {
-			for (i = 0; i < s->nrecs; i++) {
-				if (outlen[i] < 0 || off + outlen[i] > s->cap) {
-					r = -EIO;
-					break;
-				}
-				s->outoff[i] = off;
-				s->outlen[i] = outlen[i];
-				memcpy(s->plain + off, out[i].iov_base, outlen[i]);
-				off += outlen[i];
-			}
-		}
-
-		if (!r)
-			memcpy(s->types, outtypes, s->nrecs);
-
-		pthread_mutex_lock(&cw->lock);
-		s->err = r;
-		s->state = 2;		/* DONE */
-		if (!r) {
-			cw->batches++;
-			cw->recs += s->nrecs;
-			cw->bytes += off;
-		}
-		pthread_cond_broadcast(&cw->cond);
-		while (!cw->quit && cw->count > 0 &&
-		       cw->q[cw->head].state == 2)
-			pthread_cond_wait(&cw->cond, &cw->lock);
-		pthread_mutex_unlock(&cw->lock);
-	}
-	return NULL;
-}
-
-/* main 把已解析的密文记录拷进空闲槽并提交；等队列有空位（双槽背压）。 */
-static int zx_cw_submit(struct zxsec_glue *g,
-			const struct iovec *recs, const uint8_t *types,
-			int nrecs, size_t cap)
-{
-	struct zx_cw *cw = &g_cw;
-	struct zx_cw_slot *s;
-	size_t off = 0;
-	int i;
-
-	pthread_mutex_lock(&cw->lock);
-	while (!cw->quit && cw->count >= ZX_CW_SLOTS)
-		pthread_cond_wait(&cw->cond, &cw->lock);
-	if (cw->quit) {
-		pthread_mutex_unlock(&cw->lock);
-		return -EIO;
-	}
-	s = &cw->q[cw->tail];
-	for (i = 0; i < nrecs; i++) {
-		if (recs[i].iov_len > cap - off) {
-			pthread_mutex_unlock(&cw->lock);
-			return -EIO;
-		}
-		memcpy(s->cipher + off, recs[i].iov_base, recs[i].iov_len);
-		s->recs[i].iov_base = s->cipher + off;
-		s->recs[i].iov_len = recs[i].iov_len;
-		off += recs[i].iov_len;
-	}
-	s->nrecs = nrecs;
-	memcpy(s->types, types, nrecs);
-	s->err = 0;
-	s->state = 1;		/* RAW */
-	cw->tail = (cw->tail + 1) % ZX_CW_SLOTS;
-	cw->count++;
-	pthread_cond_broadcast(&cw->cond);
-	pthread_mutex_unlock(&cw->lock);
-	return 0;
-}
-
-/* main 按 FIFO 取走已解密批次，明文指针挂到 g->tls_pl_*；
- * 槽保持 HELD 直到 g->tls_pl_n 条记录全部被上层消费完。 */
-static int zx_cw_fetch(struct zxsec_glue *g)
-{
-	struct zx_cw *cw = &g_cw;
-	struct zx_cw_slot *s;
-	int i;
-
-	pthread_mutex_lock(&cw->lock);
-	while (!cw->quit && (cw->count == 0 || cw->q[cw->head].state != 2))
-		pthread_cond_wait(&cw->cond, &cw->lock);
-	if (cw->quit) {
-		pthread_mutex_unlock(&cw->lock);
-		return -EIO;
-	}
-	s = &cw->q[cw->head];
-	if (s->err) {
-		int err = s->err;
-
-		cw->head = (cw->head + 1) % ZX_CW_SLOTS;
-		cw->count--;
-		s->state = 0;
-		pthread_cond_broadcast(&cw->cond);
-		pthread_mutex_unlock(&cw->lock);
-		return err;
-	}
-	for (i = 0; i < s->nrecs; i++) {
-		g->tls_pl_ptr[i] = s->plain + s->outoff[i];
-		g->tls_pl_len[i] = (size_t)s->outlen[i];
-		g->tls_pl_pos[i] = 0;
-	}
-	memcpy(g->tls_pl_types, s->types, s->nrecs);
-	g->tls_pl_n = s->nrecs;
-	g->tls_pl_idx = 0;
-	s->state = 3;		/* HELD */
-	pthread_mutex_unlock(&cw->lock);
-	return 0;
-}
-
-static void zx_cw_release(void)
-{
-	struct zx_cw *cw = &g_cw;
-
-	pthread_mutex_lock(&cw->lock);
-	if (cw->count > 0 && cw->q[cw->head].state == 3) {
-		cw->q[cw->head].state = 0;
-		cw->head = (cw->head + 1) % ZX_CW_SLOTS;
-		cw->count--;
-		pthread_cond_broadcast(&cw->cond);
-	}
-	pthread_mutex_unlock(&cw->lock);
-}
-
-/* 取回一批解密结果并完成 CSTP 类型校验与背压判断。
- * 返回 1 = 明文已挂到 g->tls_pl_*（调用方 goto have_plain）；
- * 0 = 背压丢弃（返回 -EAGAIN）；<0 = 致命错误。 */
-static int zx_cw_deliver(struct openconnect_info *vpninfo)
-{
-	struct zxsec_glue *g = &g_zx;
-	int dbg = g->dbg;
-	int r = zx_cw_fetch(g), i;
-
-	if (r < 0) {
-		vpn_progress(vpninfo, PRG_ERR,
-			     _("ZXSEC: CSTP decrypt failed: %s\n"),
-			     strerror(-r));
-		return -EIO;
-	}
-	for (i = 0; i < g->tls_pl_n; i++) {
-		if (g->tls13 && g->tls_pl_types[i] != 0x17) {
-			vpn_progress(vpninfo, PRG_ERR,
-				     _("ZXSEC: CSTP TLS1.3 inner record type %02x (KeyUpdate/PHA unsupported)\n"),
-				     g->tls_pl_types[i]);
-			return g->tls_pl_types[i] == 0x15 ? 0 : -EIO;
-		}
-	}
-	if (vpninfo->incoming_queue.count >= ZX_CSTP_BP_HIGH) {
-		if (!g_cstp_bp_active) {
-			g_cstp_bp_active = 1;
-			g_cstp_bp_pauses++;
-			if (dbg)
-				vpn_progress(vpninfo, PRG_INFO,
-					     _("ZXSEC: CSTP rx drop mode on (q=%d)\n"),
-					     vpninfo->incoming_queue.count);
-		}
-		g_cstp_bp_drops += g->tls_pl_n;
-		g->tls_pl_n = g->tls_pl_idx = 0;
-		return 0;
-	}
-	if (g_cstp_bp_active) {
-		g_cstp_bp_active = 0;
-		if (dbg)
-			vpn_progress(vpninfo, PRG_INFO,
-				     _("ZXSEC: CSTP rx drop mode off\n"));
-	}
-	return 1;
-}
-
-static void zx_cw_start(struct openconnect_info *vpninfo)
-{
-	struct zx_cw *cw = &g_cw;
-	struct zxsec_glue *g = &g_zx;
-	size_t cap = g->tls_rxbuf_cap ? g->tls_rxbuf_cap : CSTP_RXBUF;
-
-	if (cw->started || !zx_cw_enabled() || g->ktls)
-		return;
-	for (int i = 0; i < ZX_CW_SLOTS; i++) {
-		cw->q[i].cipher = malloc(cap);
-		cw->q[i].plain = malloc(cap);
-		if (!cw->q[i].cipher || !cw->q[i].plain) {
-			for (int j = 0; j < ZX_CW_SLOTS; j++) {
-				free(cw->q[j].cipher);
-				free(cw->q[j].plain);
-				cw->q[j].cipher = cw->q[j].plain = NULL;
-			}
-			vpn_progress(vpninfo, PRG_ERR,
-				     _("ZX_CW: buffer alloc failed\n"));
-			return;
-		}
-		cw->q[i].cap = cap;
-		cw->q[i].state = 0;
-	}
-	cw->quit = 0;
-	cw->head = cw->tail = cw->count = 0;
-	cw->batches = cw->recs = cw->bytes = 0;
-	if (pthread_create(&cw->tid, NULL, zx_cw_fn, cw)) {
-		vpn_progress(vpninfo, PRG_ERR,
-			     _("ZX_CW: pthread_create failed: %s\n"),
-			     strerror(errno));
-		for (int i = 0; i < ZX_CW_SLOTS; i++) {
-			free(cw->q[i].cipher);
-			free(cw->q[i].plain);
-			cw->q[i].cipher = cw->q[i].plain = NULL;
-		}
-		return;
-	}
-	cw->started = 1;
-	cw->enabled = 1;
-	vpn_progress(vpninfo, PRG_INFO,
-		     _("ZX_CW: CSTP decrypt thread started (cap=%zu)\n"), cap);
-}
-
-static void zx_cw_stop(void)
-{
-	struct zx_cw *cw = &g_cw;
-
-	if (!cw->started)
-		return;
-	pthread_mutex_lock(&cw->lock);
-	cw->quit = 1;
-	cw->enabled = 0;
-	pthread_cond_broadcast(&cw->cond);
-	pthread_mutex_unlock(&cw->lock);
-	pthread_join(cw->tid, NULL);
-	for (int i = 0; i < ZX_CW_SLOTS; i++) {
-		free(cw->q[i].cipher);
-		free(cw->q[i].plain);
-		cw->q[i].cipher = cw->q[i].plain = NULL;
-	}
-	cw->started = 0;
-}
-
 int zxsec_cstp_read(struct openconnect_info *vpninfo, void *buf, int maxlen)
 {
 	struct zxsec_glue *g = &g_zx;
 	int dbg = g->dbg;
 	int drained = 0;	/* 已经试过 top-up 且 socket 里确实没数据了 */
-	int cw_submitted = 0;	/* 本轮已提交给解密线程的批次数 */
 	int maxb = (int)zxsec_rl_max_batch(g->tls_rl);
 
 	if (maxb < 1)
@@ -2543,8 +2213,6 @@ int zxsec_cstp_read(struct openconnect_info *vpninfo, void *buf, int maxlen)
 
 	/* 队列里还有已解密的记录（http.c 会 1 字节 1 字节地读响应头） */
 have_plain:
-	if (g_cw.enabled && g->tls_pl_idx >= g->tls_pl_n)
-		zx_cw_release();
 	if (g->tls_pl_idx < g->tls_pl_n) {
 		int i = g->tls_pl_idx;
 		size_t left = g->tls_pl_len[i] - g->tls_pl_pos[i];
@@ -2603,30 +2271,6 @@ have_plain:
 						return -EIO;
 				}
 				drained = 1;		/* EOF 留到下一轮再报 */
-			}
-
-			if (nrecs > 0 && g_cw.enabled && maxlen > 1) {
-				int dr;
-
-				/* 解密线程路径：密文拷入自包含槽后立刻推进
-				 * 读缓冲。只要双槽还有空位就继续读下一批，
-				 * 让 main 的 read(ssl_fd) 与 worker 的 SEC
-				 * 解密+arena 拷贝真正重叠。 */
-				g->tls_rxoff += consumed;
-				g->tls_rxlen -= consumed;
-				if (!g->tls_rxlen)
-					g->tls_rxoff = 0;
-				if (zx_cw_submit(g, recs, types, nrecs,
-						 g->tls_rxbuf_cap) < 0)
-					return -EIO;
-				cw_submitted = 1;
-				if (g_cw.count < ZX_CW_SLOTS &&
-				    g->tls_rxlen < g->tls_rxbuf_cap)
-					continue;
-				dr = zx_cw_deliver(vpninfo);
-				if (dr == 1)
-					goto have_plain;
-				return dr == 0 ? -EAGAIN : dr;
 			}
 
 			if (nrecs > 0) {
@@ -2753,13 +2397,6 @@ have_plain:
 		{
 			int f = cstp_fill(g, vpninfo);
 
-			if (cw_submitted && f <= 0) {
-				int dr = zx_cw_deliver(vpninfo);
-
-				if (dr == 1)
-					goto have_plain;
-				return dr == 0 ? -EAGAIN : dr;
-			}
 			if (f > 0) {
 				if (dbg)
 					fprintf(stderr, "[cstp] rx raw buf=%zu\n",
@@ -3277,8 +2914,6 @@ static const char *zx_affinity_spec(const char *envname)
 		if (!strcmp(envname, "ZX_TX_THREAD_CPU"))
 			return "1";
 		if (!strcmp(envname, "ZX_RX_THREAD_CPU"))
-			return "2";
-		if (!strcmp(envname, "ZX_CSTP_WORKER_CPU"))
 			return "2";
 	}
 	return NULL;
@@ -4890,12 +4525,10 @@ void zx_dp_start(struct openconnect_info *vpninfo)
 	zx_tunwriter_start(vpninfo);
 	zx_txworker_start(vpninfo);
 	zx_rxworker_start(vpninfo);
-	zx_cw_start(vpninfo);
 }
 
 void zx_dp_stop(struct openconnect_info *vpninfo)
 {
-	zx_cw_stop();
 	zx_rxworker_stop(vpninfo);
 	zx_txworker_stop(vpninfo);
 	zx_tunwriter_stop(vpninfo);

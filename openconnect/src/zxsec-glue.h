@@ -59,8 +59,7 @@ int  zxsec_cstp_write_wait(struct openconnect_info *vpninfo, void *buf, int len)
  * free_queue、把 rx 统计累加回 vpninfo->stats。写线程本身不碰 vpninfo
  * 的队列和统计，避免与主循环竞争。
  * 可选绑核：ZX_MAIN_CPU（主线程）、ZX_TUN_WRITER_CPU（写线程）、
- * ZX_TX_THREAD_CPU（DTLS TX 线程）、ZX_RX_THREAD_CPU（DTLS RX 线程）、
- * ZX_CSTP_WORKER_CPU（CSTP 解密线程），
+ * ZX_TX_THREAD_CPU（DTLS TX 线程）、ZX_RX_THREAD_CPU（DTLS RX 线程），
  * 形如 "2" 或 "2,3"；4 核默认自动绑核（ZX_AFFINITY=0 关闭默认值）：
  * 启用 RX 线程时 main=0 / tunwriter=3 / txcrypt=1 / rxcrypt=2，SEC
  * 完成中断跟随 RX 解密线程（未启用 RX 线程时 main=2 / tunwriter=3 /
@@ -122,18 +121,6 @@ void zx_dp_stop(struct openconnect_info *vpninfo);
  * 最多等待 ZX_RX_COALESCE_US（默认 150us，0 关闭）把后续数据报并进同一批，
  * 减少 IOCTL 与 SEC 中断；空闲/低负载不等待，不增加交互延迟。
  * 调试旋钮：ZX_RX_DGRAM（1..32）、ZX_RX_TARGET_DGRAM（默认 8）。
- */
-
-/*
- * CSTP 解密线程（cstpcrypt）：把 main 的 SEC SUBMIT_BATCH 与 WC arena
- * 明文拷贝挪到独立核，与 main 的 read(ssl_fd) 构成两级流水线。
- * 双槽自包含 FIFO：main 把已解析的密文记录拷进槽后立即继续读下一批，
- * worker 解密并把明文拷到普通内存；main 按 FIFO 取回明文后仍按原语义
- * 做 CSTP 帧头解析、DPD/keepalive、背压与错误判断。
- * 默认 >2 核且启用 tunwriter 时开启，<=2 核关闭；ZX_CSTP_WORKER=1/0 强制，
- * ZX_CSTP_WORKER_CPU 指定绑核（4 核默认 "2"，与 DTLS rxcrypt 共用核）。
- * 实测 main 线程 CPU 降约 37%，总 CPU 增加约 7%（多一次密文拷贝与跨线程
- * 同步），吞吐持平；瓶颈从 main 转移到 tunwriter 的 write(tun) 内核路径。
  */
 
 #endif
