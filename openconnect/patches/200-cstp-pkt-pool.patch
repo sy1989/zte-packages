@@ -1,60 +1,87 @@
 --- a/openconnect-internal.h
 +++ b/openconnect-internal.h
-@@ -897,18 +897,44 @@
+@@ -764,6 +764,7 @@
+ 	char cancel_type;
+ 
+ 	struct pkt_q free_queue;
++	struct pkt_q free_queue_big;  /* ZXSEC: >=8KB 大包独立池，避免上行小 ACK 挤占 */
+ 	struct pkt_q incoming_queue;
+ 	struct pkt_q outgoing_queue;
+ 	struct pkt_q tcp_control_queue;		/* Control packets to be sent via TCP */
+@@ -897,18 +898,28 @@
  	q->tail = &q->head;
  }
  
-+/* ZXSEC: 池容量上限由 zxsec-glue.c 导出（默认 512，ZX_PKT_POOL_MAX 可覆盖）。
-+ * 原版仅缓存 max_qlen*2=64 个 pkt，CSTP 满速时在途包远超 64，
-+ * 每包都要 malloc(16KB)/free 触发 musl heap 扩展/收缩。 */
++/* ZXSEC: 按尺寸分档双池。原版单池上限 max_qlen*2=64，CSTP 满速时在途包
++ * 远超 64，每包 malloc(16KB)/free 触发 musl heap 扩展/收缩。
++ * 若把单池直接放大并遍历匹配，上行 ACK 的 2KB 小包会留在队头饥饿堆积、
++ * 占满池容量，反而使下行 16KB 大包每包重新 malloc（DTLS 回归）。
++ * 因此大包(>=8KB)与小块各自独立池，均 O(1) 复用。 */
++#define ZX_PKT_BIG_MIN 8192
 +extern int zx_pkt_pool_max;
-+
-+/* 从池中取第一个足够大的 pkt，避免小包堵在队头挡住 CSTP 的 16KB 块 */
-+static inline struct pkt *pkt_q_take_fit(struct pkt_q *q, int need)
-+{
-+	struct pkt **pp = &q->head;
-+
-+	while (*pp) {
-+		struct pkt *p = *pp;
-+
-+		if (p->alloc_len >= need) {
-+			*pp = p->next;
-+			if (!*pp)
-+				q->tail = pp;
-+			q->count--;
-+			p->next = NULL;
-+			return p;
-+		}
-+		pp = &p->next;
-+	}
-+	return NULL;
-+}
 +
  static inline struct pkt *alloc_pkt(struct openconnect_info *vpninfo, int len)
  {
  	int alloc_len = sizeof(struct pkt) + len;
-+	struct pkt *pkt = pkt_q_take_fit(&vpninfo->free_queue, alloc_len);
- 
+-
 -	if (vpninfo->free_queue.head &&
 -	    vpninfo->free_queue.head->alloc_len >= alloc_len)
 -		return dequeue_packet(&vpninfo->free_queue);
-+	if (pkt)
-+		return pkt;
++	struct pkt_q *q = (alloc_len >= ZX_PKT_BIG_MIN)
++		? &vpninfo->free_queue_big : &vpninfo->free_queue;
++	struct pkt *pkt;
  
  	if (alloc_len < 2048)
  		alloc_len = 2048;
  
 -	struct pkt *pkt = malloc(alloc_len);
++	if (q->head && q->head->alloc_len >= alloc_len)
++		return dequeue_packet(q);
++
 +	pkt = malloc(alloc_len);
  	if (pkt)
  		pkt->alloc_len = alloc_len;
  	return pkt;
-@@ -919,7 +945,7 @@
+@@ -916,11 +927,21 @@
+ 
+ static inline void free_pkt(struct openconnect_info *vpninfo, struct pkt *pkt)
+ {
++	struct pkt_q *q;
++	int limit;
++
  	if (!pkt)
  		return;
  
 -	if (vpninfo->free_queue.count < vpninfo->max_qlen * 2)
-+	if (vpninfo->free_queue.count < zx_pkt_pool_max)
- 		requeue_packet(&vpninfo->free_queue, pkt);
+-		requeue_packet(&vpninfo->free_queue, pkt);
++	if (pkt->alloc_len >= ZX_PKT_BIG_MIN) {
++		q = &vpninfo->free_queue_big;
++		limit = zx_pkt_pool_max;
++	} else {
++		q = &vpninfo->free_queue;
++		limit = vpninfo->max_qlen * 2;
++	}
++	if (q->count < limit)
++		requeue_packet(q, pkt);
  	else
  		free(pkt);
+ }
+--- a/library.c
++++ b/library.c
+@@ -77,6 +77,7 @@
+ 	vpninfo->external_browser = DEFAULT_EXTERNAL_BROWSER;
+ #endif
+ 	init_pkt_queue(&vpninfo->free_queue);
++	init_pkt_queue(&vpninfo->free_queue_big);
+ 	init_pkt_queue(&vpninfo->incoming_queue);
+ 	init_pkt_queue(&vpninfo->outgoing_queue);
+ 	init_pkt_queue(&vpninfo->tcp_control_queue);
+@@ -789,6 +790,8 @@
+ 	struct pkt *pkt;
+ 	while ((pkt = dequeue_packet(&vpninfo->free_queue)))
+ 		free(pkt);
++	while ((pkt = dequeue_packet(&vpninfo->free_queue_big)))
++		free(pkt);
+ 
+ 	free(vpninfo->bearer_token);
+ 	free(vpninfo);
