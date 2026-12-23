@@ -24,6 +24,8 @@ void zxsec_glue_dtls_check(struct openconnect_info *vpninfo);
 void zxsec_glue_dtls_activate(struct openconnect_info *vpninfo);
 void zxsec_glue_dtls_disable(void);
 void zxsec_rx_drain_wake(void);
+int  zx_rxworker_direct(void);   /* 1=rxcrypt 直投 tunwriter 队列 */
+int  zx_rxworker_error(void);    /* 非 0=rxcrypt 解密失败，需重连 */
 int  zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 		     int maxlen);
 int  zxsec_dtls_write(struct openconnect_info *vpninfo, void *buf, int len);
@@ -82,10 +84,14 @@ void zx_dp_stop(struct openconnect_info *vpninfo);
 
 /*
  * DTLS RX 线程：recvmmsg + flatten + SUBMIT_BATCH + 从 WC arena 拷明文
- * 全部挪到独立线程（rxcrypt），结果放进环形缓冲；主线程只从环里取
- * 已解密记录（普通内存 memcpy ~0.3us vs arena ~9us），通过唤醒管道
- * 挂到主循环 epoll/select。中断跟随（ZX_SEC_IRQ_FOLLOW）在启用该线程
- * 时改跟 RX 线程 CPU（SUBMIT_BATCH 等待者）。
+ * 全部挪到独立线程（rxcrypt）。默认直投模式（ZX_RX_DIRECT=1）：解密后
+ * 直接把明文装进 pkt 投到 tunwriter 队列，省掉 RX 环拷贝、唤醒管道和
+ * 主循环 ring pop；主线程每轮只做 TX handoff 与错误检查。pkt 由 rxcrypt
+ * 从 tunwriter 回收链独占复用，不跨线程访问 free_queue 池。队列满即背压，
+ * 上限 ZX_RX_DIRECT_MAXQ（默认 512）。ZX_RX_DIRECT=0 回退旧环路径做 A/B，
+ * ZX_TUN_WRITER=0 时自动回退。
+ * 中断跟随（ZX_SEC_IRQ_FOLLOW）在启用该线程时改跟 RX 线程 CPU
+ * （SUBMIT_BATCH 等待者）。
  * 默认与 TX 线程一致：>2 核开启，<=2 核关闭；ZX_RX_THREAD=1/0 强制，
  * ZX_RX_THREAD_CPU 指定绑核（4 核默认 "2"，main 随之改绑到 "0"）。握手/重连期间线程暂停，
  * 由 zxsec_glue_dtls_disable()/init() 暂停、activate() 恢复。

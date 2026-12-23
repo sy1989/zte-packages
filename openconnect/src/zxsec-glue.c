@@ -183,10 +183,17 @@ static void __attribute__((constructor)) zx_pkt_pool_init(void)
 #define RX_HEAVY_THRESH      2      /* 连续密集 N 次后才开始攒批 */
 #define RX_BUF   1700          /* > MTU；DTLS 数据报上限 */
 
-/* RX 解密线程环形缓冲：每槽存一条已解密记录（含 1B AC_PKT 类型）。
- * 槽步长 1728（>= RX_BUF 且 64B 对齐），256 槽约 432KB。 */
+/* RX 解密线程环形缓冲（ZX_RX_DIRECT=0 回退路径）：每槽存一条已解密记录
+ * （含 1B AC_PKT 类型）。槽步长 1728（>= RX_BUF 且 64B 对齐），256 槽约 432KB。 */
 #define ZX_RXR_SLOTS      256
 #define ZX_RXR_SLOT_SIZE  1728
+
+/* 直投模式：rxcrypt 解密后直接把明文装进 pkt 投进 tunwriter 队列，
+ * 取消 RX 环拷贝、唤醒管道与主循环 ring pop；队列上限即背压水位。
+ * ZX_RX_DIRECT=0 回退旧环路径，ZX_RX_DIRECT_MAXQ 调背压上限。 */
+#define ZX_RX_DIRECT_MAXQ_DEF 512
+#define ZX_RX_PKT_SIZE  ((int)sizeof(struct pkt) + 1 + RX_BUF)
+#define ZX_RX_PKT_CACHE_MAX 1024
 
 /* NPU 忙时 glue 层重试上限（record 层已先做 8×500us，这里兜底 4×2ms） */
 #define ZXSEC_GLUE_BUSY_RETRIES  4
@@ -401,7 +408,15 @@ static void zx_txworker_flush(void);
 static int zx_txworker_ready(const struct zxsec_glue *g);
 static int zx_txworker_handoff(struct openconnect_info *vpninfo);
 
+int zx_tunwriter_enabled(void);
+
 static int zx_rxthread_enabled(void);
+static int zx_rx_direct_enabled(void);
+int zx_rxworker_direct(void);
+int zx_rxworker_error(void);
+static void zx_rx_direct_stats(int *qc, int *fc, int *pc,
+			       unsigned long long *al,
+			       unsigned long long *ea);
 static void zx_rxworker_start(struct openconnect_info *vpninfo);
 static void zx_rxworker_stop(struct openconnect_info *vpninfo);
 static void zx_rxworker_pause(void);
@@ -410,21 +425,26 @@ static int zx_rxworker_pop(struct zxsec_glue *g, unsigned char *buf,
 			   int maxlen);
 
 /* DTLS RX 解密线程状态（独立于 g_zx，见 zx_rxworker_* 实现）。
- * started=1 时主线程的 zxsec_dtls_read 走环形缓冲；paused=1 表示当前
+ * 直投模式下解密后的 pkt 直接挂进 tunwriter 队列；旧环路径下
+ * started=1 时主线程的 zxsec_dtls_read 走环形缓冲。paused=1 表示当前
  * 处于握手/重连阶段，线程不读 socket，dtls_fd 交还主线程（GnuTLS）。 */
 struct zx_rxworker {
 	pthread_mutex_t lock;
 	pthread_cond_t cond;
 	pthread_t tid;
-	int started, quit, paused, active, space_wait;
+	int started, quit, paused, active, space_wait, direct;
 	int fd;
 	int ctrl_rd, ctrl_wr;       /* 主线程 -> 工作线程：暂停/退出唤醒 */
-	int wake_rd, wake_wr;       /* 工作线程 -> 主循环：有记录可读 */
+	int wake_rd, wake_wr;       /* 旧环路径：工作线程 -> 主循环唤醒 */
 	int err;                    /* 解密/收包错误（负值），主线程据此重连 */
 	uint8_t *ring;
 	int *rlens;
 	int ring_cap, ring_head, ring_tail, ring_count;
+	struct pkt *pkt_cache;      /* 直投模式：rxcrypt 独占的空闲 pkt 链表 */
+	int pkt_cache_n;
+	int maxq;
 	unsigned long long batches, recs, bytes;
+	unsigned long long allocs, eagain;
 };
 
 static struct zx_rxworker g_rxw = {
@@ -432,6 +452,7 @@ static struct zx_rxworker g_rxw = {
 	.cond = PTHREAD_COND_INITIALIZER,
 	.ctrl_rd = -1, .ctrl_wr = -1,
 	.wake_rd = -1, .wake_wr = -1,
+	.maxq = ZX_RX_DIRECT_MAXQ_DEF,
 };
 
 /* ---------------- LuCI 遥测导出 ---------------- */
@@ -541,6 +562,15 @@ static void zxsec_stats_maybe_dump(void)
 		t_busy + w_busy + g->st_cstp_busy,
 		g->st_userptr_ok, g->st_userptr_fb,
 		g_cstp_bp_pauses, g_cstp_bp_drops);
+	{
+		int qc, fc, pc;
+		unsigned long long al, ea;
+
+		zx_rx_direct_stats(&qc, &fc, &pc, &al, &ea);
+		fprintf(f, "rx_qcount=%d\nrx_freecount=%d\nrx_pkt_cache=%d\n"
+			   "rx_allocs=%llu\nrx_eagain=%llu\n",
+			qc, fc, pc, al, ea);
+	}
 	fclose(f);
 	rename(tmp, stats_path);
 }
@@ -2814,6 +2844,45 @@ static int zx_rxthread_enabled(void)
 	return cached;
 }
 
+/* 直投模式默认开启（依赖 tunwriter 线程；ZX_TUN_WRITER=0 时回退环路径）。
+ * ZX_RX_DIRECT=0 可回退旧 RX 环 + 唤醒管道做 A/B。 */
+static int zx_rx_direct_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		const char *e = getenv("ZX_RX_DIRECT");
+		long v;
+
+		if (e) {
+			v = atol(e);
+			cached = (v != 0);
+		} else {
+			cached = zx_tunwriter_enabled();
+		}
+	}
+	return cached;
+}
+
+int zx_rxworker_direct(void)
+{
+	/* CSTP 模式下 rxcrypt 线程虽然已创建但一直 paused/active=0，
+	 * 此时 tunwriter 的 freelist 仍必须由主线程 pump 回收，
+	 * 否则 CSTP 的 16KB pkt 会无限堆积触发 OOM。 */
+	return g_rxw.started && g_rxw.direct && g_rxw.active &&
+	       !g_rxw.paused;
+}
+
+int zx_rxworker_error(void)
+{
+	int err;
+
+	pthread_mutex_lock(&g_rxw.lock);
+	err = g_rxw.err;
+	pthread_mutex_unlock(&g_rxw.lock);
+	return err;
+}
+
 /* 绑核默认值：各线程可按环境变量单独覆盖；ZX_AFFINITY=0 关闭默认值。
  * 4 核实测单线程 RX 时 main=2、tunwriter=3、tx=1 + SEC 中断跟随 CPU2
  * 最优（下行 245 -> 310 Mbit/s）。启用 RX 解密线程后改为 main=0、
@@ -3018,8 +3087,24 @@ static void *zx_tunwriter_fn(void *arg)
 			break;
 		}
 		batch = tw->head;
-		tw->head = tw->tail = NULL;
-		tw->qcount = 0;
+		/* 直投模式每次只取一小批：pkt 回收更平滑，rxcrypt 的本地
+		 * pkt_cache 命中率高，避免 tunwriter 攒几百包才归还导致
+		 * rxcrypt 反复 malloc。CSTP 路径仍一次取完整批。 */
+		if (zx_rxworker_direct() && tw->qcount > 64) {
+			struct pkt *p = batch;
+			int left = 64;
+
+			while (--left > 0 && p->next)
+				p = p->next;
+			tw->head = p->next;
+			p->next = NULL;
+			tw->qcount -= 64;
+		} else {
+			tw->head = tw->tail = NULL;
+			tw->qcount = 0;
+		}
+		/* 腾出队列空间：直投模式下 rxcrypt 可能正等背压水位下降 */
+		pthread_cond_broadcast(&tw->cond);
 		pthread_mutex_unlock(&tw->lock);
 
 		p = batch;
@@ -3186,9 +3271,15 @@ void zx_tunwriter_pump(struct openconnect_info *vpninfo)
 		return;
 
 	pthread_mutex_lock(&tw->lock);
-	fl = tw->freelist;
-	tw->freelist = NULL;
-	tw->freecount = 0;
+	/* 直投模式下 tunwriter 回收的 pkt 归 rxcrypt 线程独占复用，
+	 * 主线程不碰 freelist，避免跨线程访问 free_queue 池。 */
+	if (zx_rxworker_direct()) {
+		fl = NULL;
+	} else {
+		fl = tw->freelist;
+		tw->freelist = NULL;
+		tw->freecount = 0;
+	}
 	dp = tw->done_pkts;
 	db = tw->done_bytes;
 	tw->done_pkts = tw->done_bytes = 0;
@@ -3728,6 +3819,194 @@ static int zx_rxworker_pop(struct zxsec_glue *g, unsigned char *buf, int maxlen)
 	return len;
 }
 
+/* -------------------- DTLS RX 直投（无环、无唤醒管道） -------------------- */
+
+/* 从 tunwriter 回收链批量取回 pkt 到 rxcrypt 独占缓存：
+ * 这样 free_queue/free_queue_big 仍只被主线程访问，不引入跨线程竞争。
+ * 直投 pkt 统一按 ZX_RX_PKT_SIZE 分配，尺寸不符或缓存超上限的直接 free，
+ * 保证内存有界且 cache 头节点永远可用（O(1)、无尺寸匹配扫描）。 */
+static void zx_rx_direct_recycle(struct zx_rxworker *rw)
+{
+	struct zx_tunwriter *tw = &g_tw;
+	struct pkt *fl;
+
+	pthread_mutex_lock(&tw->lock);
+	fl = tw->freelist;
+	tw->freelist = NULL;
+	tw->freecount = 0;
+	pthread_mutex_unlock(&tw->lock);
+
+	while (fl) {
+		struct pkt *next = fl->next;
+
+		fl->next = NULL;
+		if (fl->alloc_len >= ZX_RX_PKT_SIZE &&
+		    rw->pkt_cache_n < ZX_RX_PKT_CACHE_MAX) {
+			fl->next = rw->pkt_cache;
+			rw->pkt_cache = fl;
+			rw->pkt_cache_n++;
+		} else {
+			free(fl);
+		}
+		fl = next;
+	}
+}
+
+static struct pkt *zx_rx_direct_pkt_get(struct zx_rxworker *rw)
+{
+	struct pkt *p = rw->pkt_cache;
+
+	if (p) {
+		rw->pkt_cache = p->next;
+		rw->pkt_cache_n--;
+		p->next = NULL;
+		return p;
+	}
+	p = malloc(ZX_RX_PKT_SIZE);
+	if (p) {
+		p->alloc_len = ZX_RX_PKT_SIZE;
+		rw->allocs++;
+	}
+	return p;
+}
+
+static void zx_rx_direct_pkt_put(struct zx_rxworker *rw, struct pkt *p)
+{
+	if (p->alloc_len < ZX_RX_PKT_SIZE ||
+	    rw->pkt_cache_n >= ZX_RX_PKT_CACHE_MAX) {
+		free(p);
+		return;
+	}
+	p->next = rw->pkt_cache;
+	rw->pkt_cache = p;
+	rw->pkt_cache_n++;
+}
+
+/* 直投背压：队列满时等 tunwriter 腾出空间（最多 5ms），仍满返回 -EAGAIN，
+ * 丢弃本批剩余记录；UDP 无重传，由内层 TCP 重传与内核队列溢出兜底。 */
+static int zx_rx_direct_enqueue(struct zx_rxworker *rw, struct pkt *p)
+{
+	struct zx_tunwriter *tw = &g_tw;
+	struct timespec ts;
+	int rc = 0;
+
+	pthread_mutex_lock(&tw->lock);
+	if (tw->qcount >= rw->maxq && !tw->quit) {
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_nsec += 5000000L;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
+		while (tw->qcount >= rw->maxq && !tw->quit) {
+			if (pthread_cond_timedwait(&tw->cond, &tw->lock, &ts)
+			    == ETIMEDOUT)
+				break;
+		}
+	}
+	if (tw->qcount >= rw->maxq || tw->quit) {
+		rw->eagain++;
+		rc = -EAGAIN;
+	} else {
+		p->next = NULL;
+		if (!tw->head) {
+			tw->head = tw->tail = p;
+			pthread_cond_signal(&tw->cond);
+		} else {
+			tw->tail->next = p;
+			tw->tail = p;
+		}
+		tw->qcount++;
+	}
+	pthread_mutex_unlock(&tw->lock);
+	return rc;
+}
+
+static void zx_rx_direct_stats(int *qc, int *fc, int *pc,
+			       unsigned long long *al,
+			       unsigned long long *ea)
+{
+	struct zx_tunwriter *tw = &g_tw;
+	struct zx_rxworker *rw = &g_rxw;
+
+	pthread_mutex_lock(&tw->lock);
+	*qc = tw->qcount;
+	*fc = tw->freecount;
+	pthread_mutex_unlock(&tw->lock);
+	pthread_mutex_lock(&rw->lock);
+	*pc = rw->pkt_cache_n;
+	*al = rw->allocs;
+	*ea = rw->eagain;
+	pthread_mutex_unlock(&rw->lock);
+}
+
+/* 把刚解密的 n 条记录从 WC arena 直接装进 pkt 投给 tunwriter：
+ * 相比旧环路径，省掉 ring 拷贝 + 唤醒管道 + main ring pop memcpy。
+ * 音频/控制记录（DPD/KEEPALIVE）在本线程就地处理，不进 tun 队列。 */
+static int zx_rx_direct_publish(struct zx_rxworker *rw, int n)
+{
+	struct zxsec_glue *g = &g_zx;
+	struct openconnect_info *vpninfo = g->vpninfo;
+	unsigned long long bytes = 0;
+
+	zx_rx_direct_recycle(rw);
+	for (int i = 0; i < n; i++) {
+		int len = g->plain_len[i];
+		unsigned char *plain = g->plain[i].iov_base;
+		struct pkt *p;
+
+		if (g->types[i] != 0x17 || len <= 0 || len > RX_BUF)
+			return -EIO;
+		p = zx_rx_direct_pkt_get(rw);
+		if (!p)
+			return -ENOMEM;
+		memcpy(p->data - 1, plain, (size_t)len);
+		p->len = len - 1;
+
+		switch (plain[0]) {
+		case AC_PKT_DATA:
+			if (zx_rx_direct_enqueue(rw, p) < 0) {
+				zx_rx_direct_pkt_put(rw, p);
+				return -EAGAIN;
+			}
+			break;
+		case AC_PKT_DPD_OUT:
+		{
+			char magic = AC_PKT_DPD_RESP;
+
+			if (vpninfo && zxsec_dtls_write(vpninfo, &magic, 1) != 1)
+				vpn_progress(vpninfo, PRG_ERR,
+					     _("Failed to send DPD response. Expect disconnect\n"));
+			zx_rx_direct_pkt_put(rw, p);
+			break;
+		}
+		case AC_PKT_DPD_RESP:
+		case AC_PKT_KEEPALIVE:
+			zx_rx_direct_pkt_put(rw, p);
+			break;
+		default:
+			if (vpninfo)
+				vpn_progress(vpninfo, PRG_ERR,
+					     _("ZXSEC: unexpected DTLS pkt type %02x\n"),
+					     plain[0]);
+			zx_rx_direct_pkt_put(rw, p);
+			break;
+		}
+		g->st_dtls_rx_pkts++;
+		g->st_dtls_rx_bytes += (unsigned long long)len;
+		bytes += (unsigned long long)len;
+	}
+	if (vpninfo)
+		vpninfo->dtls_times.last_rx = time(NULL);
+	pthread_mutex_lock(&rw->lock);
+	rw->batches++;
+	rw->recs += (unsigned long long)n;
+	rw->bytes += bytes;
+	pthread_mutex_unlock(&rw->lock);
+	zxsec_stats_maybe_dump();
+	return 0;
+}
+
 /* 把刚解密的 n 条记录从 WC arena 拷进环形缓冲：先在锁外写入空闲槽
  * （消费端只看 head..head+count，不会碰到），再短临界区发布 tail。
  * arena 读很慢（~9us/1400B），所以这次拷贝放在 RX 线程上。 */
@@ -3846,7 +4125,15 @@ static void zx_rxworker_do_batch(struct zx_rxworker *rw, int fd)
 			zx_rxworker_fail(rw, r);
 			return;
 		}
-		if (zx_rxring_publish(rw, n) < 0) {
+		if (rw->direct) {
+			int pr = zx_rx_direct_publish(rw, n);
+
+			/* -EAGAIN 是背压丢包（UDP 语义），不当作解密失败重连 */
+			if (pr < 0 && pr != -EAGAIN) {
+				zx_rxworker_fail(rw, pr);
+				return;
+			}
+		} else if (zx_rxring_publish(rw, n) < 0) {
 			zx_rxworker_fail(rw, -EIO);
 			return;
 		}
@@ -3932,7 +4219,7 @@ static void *zx_rxworker_fn(void *arg)
 			pthread_mutex_lock(&rw->lock);
 			int stop = rw->quit || rw->paused ||
 				   rw->fd != fd || rw->err;
-			if (!stop &&
+			if (!stop && !rw->direct &&
 			    rw->ring_count > rw->ring_cap - RX_RECS) {
 				rw->space_wait = 1;
 				while (!rw->quit && !rw->paused &&
@@ -3962,22 +4249,26 @@ static void zx_rxworker_start(struct openconnect_info *vpninfo)
 {
 	struct zx_rxworker *rw = &g_rxw;
 	int ctrl[2] = { -1, -1 }, wake[2] = { -1, -1 };
+	int direct = zx_rx_direct_enabled();
+	const char *e;
 
 	if (!zx_rxthread_enabled() || rw->started)
 		return;
-	rw->ring = malloc((size_t)ZX_RXR_SLOTS * ZX_RXR_SLOT_SIZE);
-	rw->rlens = calloc(ZX_RXR_SLOTS, sizeof(int));
-	if (!rw->ring || !rw->rlens) {
-		free(rw->ring);
-		free(rw->rlens);
-		rw->ring = NULL;
-		rw->rlens = NULL;
-		vpn_progress(vpninfo, PRG_ERR,
-			     _("ZX_RXWORKER: ring alloc failed\n"));
-		return;
+	if (!direct) {
+		rw->ring = malloc((size_t)ZX_RXR_SLOTS * ZX_RXR_SLOT_SIZE);
+		rw->rlens = calloc(ZX_RXR_SLOTS, sizeof(int));
+		if (!rw->ring || !rw->rlens) {
+			free(rw->ring);
+			free(rw->rlens);
+			rw->ring = NULL;
+			rw->rlens = NULL;
+			vpn_progress(vpninfo, PRG_ERR,
+				     _("ZX_RXWORKER: ring alloc failed\n"));
+			return;
+		}
 	}
 	if (pipe2(ctrl, O_NONBLOCK | O_CLOEXEC) ||
-	    pipe2(wake, O_NONBLOCK | O_CLOEXEC)) {
+	    (!direct && pipe2(wake, O_NONBLOCK | O_CLOEXEC))) {
 		if (ctrl[0] >= 0) {
 			close(ctrl[0]);
 			close(ctrl[1]);
@@ -3995,11 +4286,20 @@ static void zx_rxworker_start(struct openconnect_info *vpninfo)
 			     strerror(errno));
 		return;
 	}
+	rw->maxq = ZX_RX_DIRECT_MAXQ_DEF;
+	e = getenv("ZX_RX_DIRECT_MAXQ");
+	if (e) {
+		long v = atol(e);
+
+		if (v >= 16 && v <= 4096)
+			rw->maxq = (int)v;
+	}
 	pthread_mutex_lock(&rw->lock);
 	rw->ctrl_rd = ctrl[0];
 	rw->ctrl_wr = ctrl[1];
 	rw->wake_rd = wake[0];
 	rw->wake_wr = wake[1];
+	rw->direct = direct;
 	rw->quit = 0;
 	rw->active = 0;
 	rw->paused = 1;
@@ -4009,15 +4309,18 @@ static void zx_rxworker_start(struct openconnect_info *vpninfo)
 	rw->ring_cap = ZX_RXR_SLOTS;
 	rw->ring_head = rw->ring_tail = rw->ring_count = 0;
 	rw->batches = rw->recs = rw->bytes = 0;
+	rw->allocs = rw->eagain = 0;
 	pthread_mutex_unlock(&rw->lock);
 
 	if (pthread_create(&rw->tid, NULL, zx_rxworker_fn, NULL)) {
-		int e = errno;
+		int err = errno;
 
 		close(ctrl[0]);
 		close(ctrl[1]);
-		close(wake[0]);
-		close(wake[1]);
+		if (wake[0] >= 0) {
+			close(wake[0]);
+			close(wake[1]);
+		}
 		free(rw->ring);
 		free(rw->rlens);
 		rw->ring = NULL;
@@ -4026,20 +4329,23 @@ static void zx_rxworker_start(struct openconnect_info *vpninfo)
 		rw->wake_rd = rw->wake_wr = -1;
 		vpn_progress(vpninfo, PRG_ERR,
 			     _("ZX_RXWORKER: pthread_create failed: %s\n"),
-			     strerror(e));
+			     strerror(err));
 		return;
 	}
 	rw->started = 1;
-	vpninfo->zxrx_fd = wake[0];
+	if (!direct) {
+		vpninfo->zxrx_fd = wake[0];
 #ifndef _WIN32
-	monitor_fd_new(vpninfo, zxrx);
-	monitor_read_fd(vpninfo, zxrx);
+		monitor_fd_new(vpninfo, zxrx);
+		monitor_read_fd(vpninfo, zxrx);
 #endif
+	}
 	if (vpninfo->zxsec_dtls_active && zxsec_glue_available())
 		zx_rxworker_resume(vpninfo);
 	vpn_progress(vpninfo, PRG_INFO,
-		     _("ZX_RXWORKER: DTLS rx thread started (slots=%d)\n"),
-		     ZX_RXR_SLOTS);
+		     direct ? _("ZX_RXWORKER: DTLS rx direct started (maxq=%d)\n")
+			    : _("ZX_RXWORKER: DTLS rx ring started (slots=%d)\n"),
+		     direct ? rw->maxq : ZX_RXR_SLOTS);
 }
 
 static void zx_rxworker_stop(struct openconnect_info *vpninfo)
@@ -4077,11 +4383,23 @@ static void zx_rxworker_stop(struct openconnect_info *vpninfo)
 		close(rw->wake_wr);
 	rw->ctrl_rd = rw->ctrl_wr = -1;
 	rw->wake_rd = rw->wake_wr = -1;
+	{
+		struct pkt *p = rw->pkt_cache, *next;
+
+		while (p) {
+			next = p->next;
+			free(p);
+			p = next;
+		}
+		rw->pkt_cache = NULL;
+		rw->pkt_cache_n = 0;
+	}
 	free(rw->ring);
 	free(rw->rlens);
 	rw->ring = NULL;
 	rw->rlens = NULL;
 	rw->ring_cap = rw->ring_head = rw->ring_tail = rw->ring_count = 0;
+	rw->direct = 0;
 	rw->started = 0;
 	rw->quit = 0;
 	rw->paused = 1;
@@ -4127,6 +4445,27 @@ static void zx_rxworker_pause(void)
 	if (rw->wake_rd >= 0)
 		while (read(rw->wake_rd, tmp, sizeof(tmp)) > 0)
 			;
+	if (rw->direct) {
+		/* 清掉旧连接尚未写入 tun 的记录，避免重连后串包 */
+		struct zx_tunwriter *tw = &g_tw;
+		struct pkt *p;
+
+		pthread_mutex_lock(&tw->lock);
+		p = tw->head;
+		tw->head = tw->tail = NULL;
+		tw->qcount = 0;
+		if (p) {
+			struct pkt *tail = p;
+
+			while (tail->next)
+				tail = tail->next;
+			tail->next = tw->freelist;
+			tw->freelist = p;
+			tw->freecount = 0;
+			pthread_cond_signal(&tw->cond);
+		}
+		pthread_mutex_unlock(&tw->lock);
+	}
 }
 
 /* 握手成功、记录层启用后由主线程调用：把 dtls_fd 交给 RX 线程。 */

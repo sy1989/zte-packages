@@ -18,7 +18,7 @@
  	vpn_progress(vpninfo, PRG_DEBUG,
  		     _("DTLS initialised. DPD %d, Keepalive %d\n"),
  		     vpninfo->dtls_times.dpd, vpninfo->dtls_times.keepalive);
-@@ -268,6 +272,69 @@
+@@ -268,6 +272,82 @@
  	/* Nothing to do here for Cisco DTLS as it is preauthenticated */
  	if (vpninfo->dtls_state == DTLS_CONNECTED)
  		vpninfo->dtls_state = DTLS_ESTABLISHED;
@@ -28,6 +28,19 @@
 +	if (vpninfo->zxsec_dtls_active) {
 +		int r = 0;
 +		time_t now = time(NULL);
++
++		/* 直投模式：rxcrypt 已把解密后的 pkt 直接投进 tunwriter
++		 * 队列，主循环不再读环/收包，只做 TX handoff 与错误检查。 */
++		if (zx_rxworker_direct()) {
++			if (zx_rxworker_error()) {
++				free(vpninfo->dtls_pkt);
++				vpninfo->dtls_pkt = NULL;
++				zxsec_glue_dtls_disable();
++				dtls_reconnect(vpninfo, timeout);
++				return 1;
++			}
++			goto zx_tx;
++		}
 +
 +		while (readable) {
 +			int len = MAX(16384, vpninfo->ip_info.mtu);
