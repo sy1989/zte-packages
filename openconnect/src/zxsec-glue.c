@@ -245,6 +245,17 @@ static uint8_t *zxsec_alloc_huge(size_t *len)
 #define CSTP_AGGMAX (96 * 1024)    /* 上行一批最多攒 96KB（≤64 帧，每帧一条记录） */
 #define CSTP_TXBUF  (CSTP_AGGMAX + ZXREC_MAX_BATCH * ZXREC_OVERHEAD + 256)
 
+/* CSTP 收包背压：外层是 TCP（无丢包），内层 UDP 无反压时若 tun 写跟不上，
+ * incoming_queue 会无限堆积导致 OOM（实测 1000M 注入 1s 内 VmData 涨到
+ * 407MB、进程被 OOM killer 杀掉）。高水位（仅计 incoming_queue，不含
+ * tunwriter 自身 256 槽队列）时继续读 ssl_fd 但丢弃解密出的明文：保持
+ * TCP 窗口打开（停读会触发零窗口 persist 退避，吞吐冻结数秒），内存有界，
+ * 过载表现为有界丢包，与 DTLS 路径一致。 */
+#define ZX_CSTP_BP_HIGH 1024
+static int g_cstp_bp_active;                   /* 1 = 当前处于丢弃模式 */
+static unsigned long g_cstp_bp_pauses;         /* 进入丢弃模式次数 */
+static unsigned long long g_cstp_bp_drops;     /* 丢弃的 TLS 记录数 */
+
 /* 握手阶段 vpninfo 还没注册（TCP-only 时 dtls glue 根本不会初始化），
  * 先把 https_ssl 的 key/salt 暂存，等 cstp_connect() 里 bind 时再装。 */
 struct zxsec_pending_key {
@@ -494,7 +505,9 @@ static void zxsec_stats_maybe_dump(void)
 		"dtls_tx_busy=%lu\n"
 		"cstp_busy=%lu\n"
 		"userptr_ok=%lu\n"
-		"userptr_fb=%lu\n",
+		"userptr_fb=%lu\n"
+		"cstp_bp_pauses=%lu\n"
+		"cstp_bp_drops=%llu\n",
 		++g->st_seq, now - g->st_boot_ms,
 		g->st_dtls_tx_pkts, g->st_dtls_tx_bytes,
 		g->st_dtls_rx_pkts, g->st_dtls_rx_bytes,
@@ -505,7 +518,8 @@ static void zxsec_stats_maybe_dump(void)
 		d_busy + x_busy + g->st_dtls_busy,
 		x_seal, x_bat, x_busy,
 		t_busy + w_busy + g->st_cstp_busy,
-		g->st_userptr_ok, g->st_userptr_fb);
+		g->st_userptr_ok, g->st_userptr_fb,
+		g_cstp_bp_pauses, g_cstp_bp_drops);
 	fclose(f);
 	rename(tmp, stats_path);
 }
@@ -2019,6 +2033,8 @@ int zxsec_cstp_read(struct openconnect_info *vpninfo, void *buf, int maxlen)
 	if (maxlen <= 0)
 		return 0;
 
+	zxsec_stats_maybe_dump();
+
 	if (g->ktls)
 		return ktls_cstp_read(g, vpninfo, buf, maxlen);
 
@@ -2160,6 +2176,36 @@ have_plain:
 							     types[i]);
 						return types[i] == 0x15 ? 0 : -EIO;
 					}
+				}
+				/* 背压：下游 tun 队列积压时继续读 ssl_fd 但丢弃本批
+				 * 明文，保持 TCP 窗口打开（停读会触发零窗口 persist
+				 * 退避，吞吐冻结数秒）；内存有界，过载表现为有界丢包。 */
+				if (vpninfo->incoming_queue.count >= ZX_CSTP_BP_HIGH) {
+					if (!g_cstp_bp_active) {
+						g_cstp_bp_active = 1;
+						g_cstp_bp_pauses++;
+						if (dbg)
+							vpn_progress(vpninfo, PRG_INFO,
+								     _("ZXSEC: CSTP rx drop mode on (q=%d)\n"),
+								     vpninfo->incoming_queue.count);
+					}
+					g_cstp_bp_drops += nrecs;
+					g->tls_pl_n = g->tls_pl_idx = 0;
+					g->tls_rxoff += consumed;
+					g->tls_rxlen -= consumed;
+					if (!g->tls_rxlen)
+						g->tls_rxoff = 0;
+					/* 必须交还主循环：否则 socket 持续可读时
+					 * zxsec_cstp_read 会一直在内部丢弃，
+					 * tun_mainloop 的 pump 得不到执行，队列
+					 * 永远降不到高水位以下。 */
+					return -EAGAIN;
+				}
+				if (g_cstp_bp_active) {
+					g_cstp_bp_active = 0;
+					if (dbg)
+						vpn_progress(vpninfo, PRG_INFO,
+							     _("ZXSEC: CSTP rx drop mode off\n"));
 				}
 				g->tls_pl_n = nrecs;
 				g->tls_pl_idx = 0;
