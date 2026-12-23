@@ -2069,13 +2069,18 @@ have_plain:
 
 			if (nrecs > 0 && !drained && nrecs < maxb) {
 				/* 还装得下一批：先把已到达的数据抽干再解密，
-				 * n 由当前积压量决定，上限才是 maxb */
-				int f = cstp_fill(g, vpninfo);
+				 * n 由当前积压量决定，上限才是 maxb。
+				 * 缓冲已满时不要再读：否则 cstp_fill() 会把
+				 * “已满但已有完整记录”误判为“满而无完整记录”
+				 * 直接切断连接；先解密已有记录腾出空间。 */
+				if (g->tls_rxlen < g->tls_rxbuf_cap) {
+					int f = cstp_fill(g, vpninfo);
 
-				if (f > 0)
-					continue;	/* 又攒到记录，重新解析 */
-				if (f < 0 && f != -2)
-					return -EIO;
+					if (f > 0)
+						continue;	/* 又攒到记录，重新解析 */
+					if (f < 0 && f != -2)
+						return -EIO;
+				}
 				drained = 1;		/* EOF 留到下一轮再报 */
 			}
 
