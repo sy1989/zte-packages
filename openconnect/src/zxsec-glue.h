@@ -99,10 +99,12 @@ void zx_dp_stop(struct openconnect_info *vpninfo);
  * （2 核上线程调度竞争抵消收益，只保留 tun 写线程）；可用
  * ZX_TX_THREAD=1/0 强制开启/关闭。重负载攒批：不足目标时最多再等
  * ZX_TX_COALESCE_US（默认 150us，0 关闭）把稀疏到达的上行 ACK 并入
- * 同一批 seal+sendmmsg；批内多条小记录进一步按 MTU 合并进同一个 UDP
- * 数据报（RFC 6347 允许，与 ocserv 下行做法对称），把逐 ACK 的
- * sendmmsg/skb 开销压到一次发送。ZX_TX_DGRAM_MERGE=0 关闭合并，
- * ZX_TX_DGRAM_MAX 覆盖单报字节上限（默认 1400，上限 1472）。
+ * 同一批 seal+sendmmsg（攒批目标默认 16 条，ZX_TX_TARGET 可覆盖）；
+ * 批内多条小记录进一步按 MTU 合并进同一个 UDP 数据报（RFC 6347 允许，
+ * 与 ocserv 下行做法对称），每批 16 条小 ACK 正好合成 1 个数据报，
+ * 把逐 ACK 的 sendmmsg/skb 开销压到一次发送。ZX_TX_DGRAM_MERGE=0 关闭
+ * 合并，ZX_TX_DGRAM_MAX 覆盖单报字节上限（默认 1472 = IPv4 MTU 1500 下
+ * 的 UDP payload 上限）。
  * 可选绑核 ZX_TX_THREAD_CPU；4 核默认 main=0、txcrypt=1、rxcrypt=2、
  * tunwriter=3，SEC 跟随 rxcrypt(CPU2)，网卡 IRQ 跟随 txcrypt(CPU1)。
  */

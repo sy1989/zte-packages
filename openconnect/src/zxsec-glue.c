@@ -1177,8 +1177,9 @@ int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
  * （见 flatten_dtls 注释），客户端上行对称合并后，稀疏 ACK 攒批产生的
  * 多条小记录只需一次 UDP 发送，削掉 sendmmsg 与内核 skb 的固定开销。
  * ZX_TX_DGRAM_MERGE=0 关闭合并（回退每记录一个数据报）；
- * ZX_TX_DGRAM_MAX 覆盖单报字节上限（默认 1400，留有公网 MTU 余量）。 */
-#define ZX_TX_DGRAM_MAX_DEF 1400
+ * ZX_TX_DGRAM_MAX 覆盖单报字节上限（默认 1472 = IPv4 MTU 1500 下的
+ * UDP payload 上限，保证 16 条带 timestamp 的 TCP ACK 记录合成 1 报）。 */
+#define ZX_TX_DGRAM_MAX_DEF 1472
 #define ZX_TX_REC_PER_DGRAM 16
 
 struct zx_dgram_item {
@@ -3252,12 +3253,32 @@ void zx_tunwriter_pump(struct openconnect_info *vpninfo)
  * seal+sendmmsg，每 1–2 个 ACK 都要一次 SEC ioctl + 一次 UDP 发送，实测
  * txcrypt 烧掉 0.6 core（sendmsg 占该线程 86%）。重负载时最多再等
  * ZX_TX_COALESCE_US（默认 150us，0 关闭）把后续 ACK 并进同一批，
- * 减少 ioctl/sendmmsg 次数；空闲/低负载不等待，不增加交互延迟。 */
+ * 减少 ioctl/sendmmsg 次数；空闲/低负载不等待，不增加交互延迟。
+ * 攒批目标默认 16 条（与 ZX_TX_REC_PER_DGRAM 一致），使每批小 ACK
+ * 正好合并成 1 个 UDP 数据报；ZX_TX_TARGET 可覆盖做 A/B。 */
 #define ZX_TX_COALESCE_US_DEF 150
 #define ZX_TX_COALESCE_US_MAX 1000
-#define ZX_TX_TARGET          8
+#define ZX_TX_TARGET_DEF      16
+#define ZX_TX_TARGET_MAX      RX_RECS
 #define ZX_TX_HEAVY_GAP_US    5000
 #define ZX_TX_HEAVY_THRESH    2
+
+static int zx_tx_target(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		const char *e = getenv("ZX_TX_TARGET");
+		long v = e ? atol(e) : ZX_TX_TARGET_DEF;
+
+		if (v < 1)
+			v = 1;
+		if (v > ZX_TX_TARGET_MAX)
+			v = ZX_TX_TARGET_MAX;
+		cached = (int)v;
+	}
+	return cached;
+}
 
 struct zx_txworker {
 	pthread_mutex_t lock;
@@ -3363,6 +3384,7 @@ static int zx_txworker_send_batch(struct pkt **pkts, int np, int fd)
 static void *zx_txworker_fn(void *arg)
 {
 	struct zx_txworker *tw = arg;
+	int target = zx_tx_target();
 
 	prctl(PR_SET_NAME, "txcrypt", 0, 0, 0);
 	zx_tw_set_affinity("ZX_TX_THREAD_CPU");
@@ -3383,7 +3405,7 @@ static void *zx_txworker_fn(void *arg)
 		gen = tw->gen;
 		fd = tw->fd;
 		p = tw->head;
-		while (p && np < RX_RECS) {
+		while (p && np < target) {
 			pkts[np++] = p;
 			prev = p;
 			p = p->next;
@@ -3399,11 +3421,11 @@ static void *zx_txworker_fn(void *arg)
 
 		/* 重负载攒批：不足目标且最近密集入队时，等一小段时间把
 		 * 后续 ACK 并入同一批，减少 SEC ioctl 与 sendmmsg 次数。 */
-		if (np < ZX_TX_TARGET && tw->coalesce_us > 0 &&
+		if (np < target && tw->coalesce_us > 0 &&
 		    tw->heavy >= ZX_TX_HEAVY_THRESH &&
 		    zxsec_now_us() - tw->last_push_us < ZX_TX_HEAVY_GAP_US &&
 		    !tw->quit && tw->gen == gen) {
-			struct timespec ts;
+			struct timespec ts, now;
 			int start = np;
 
 			clock_gettime(CLOCK_REALTIME, &ts);
@@ -3412,17 +3434,37 @@ static void *zx_txworker_fn(void *arg)
 				ts.tv_sec++;
 				ts.tv_nsec -= 1000000000L;
 			}
-			(void)pthread_cond_timedwait(&tw->cond, &tw->lock, &ts);
+			/* 入队侧在队列由空变非空时会 signal；若只 timedwait 一次，
+			 * 每来一个 ACK 都会被提前唤醒并立即发批，窗口再大也攒不满
+			 * target。循环等待直到攒够 target 或绝对超时。 */
+			while (np < target && !tw->quit && tw->gen == gen) {
+				(void)pthread_cond_timedwait(&tw->cond,
+							     &tw->lock, &ts);
+				if (tw->gen != gen) {
+					pkts[np - 1]->next = tw->freelist;
+					tw->freelist = pkts[0];
+					tw->freecount += np;
+					break;
+				}
+				while (tw->head && np < target) {
+					pkts[np++] = tw->head;
+					tw->head = tw->head->next;
+				}
+				if (np >= target)
+					break;
+				clock_gettime(CLOCK_REALTIME, &now);
+				if (now.tv_sec > ts.tv_sec ||
+				    (now.tv_sec == ts.tv_sec &&
+				     now.tv_nsec >= ts.tv_nsec))
+					break;
+				if (tw->heavy < ZX_TX_HEAVY_THRESH ||
+				    zxsec_now_us() - tw->last_push_us >=
+				    ZX_TX_HEAVY_GAP_US)
+					break;
+			}
 			if (tw->gen != gen) {
-				pkts[np - 1]->next = tw->freelist;
-				tw->freelist = pkts[0];
-				tw->freecount += np;
 				pthread_mutex_unlock(&tw->lock);
 				continue;
-			}
-			while (tw->head && np < RX_RECS) {
-				pkts[np++] = tw->head;
-				tw->head = tw->head->next;
 			}
 			if (!tw->head)
 				tw->tail = NULL;
