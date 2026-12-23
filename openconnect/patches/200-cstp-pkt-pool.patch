@@ -1,0 +1,60 @@
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -897,18 +897,44 @@
+ 	q->tail = &q->head;
+ }
+ 
++/* ZXSEC: 池容量上限由 zxsec-glue.c 导出（默认 512，ZX_PKT_POOL_MAX 可覆盖）。
++ * 原版仅缓存 max_qlen*2=64 个 pkt，CSTP 满速时在途包远超 64，
++ * 每包都要 malloc(16KB)/free 触发 musl heap 扩展/收缩。 */
++extern int zx_pkt_pool_max;
++
++/* 从池中取第一个足够大的 pkt，避免小包堵在队头挡住 CSTP 的 16KB 块 */
++static inline struct pkt *pkt_q_take_fit(struct pkt_q *q, int need)
++{
++	struct pkt **pp = &q->head;
++
++	while (*pp) {
++		struct pkt *p = *pp;
++
++		if (p->alloc_len >= need) {
++			*pp = p->next;
++			if (!*pp)
++				q->tail = pp;
++			q->count--;
++			p->next = NULL;
++			return p;
++		}
++		pp = &p->next;
++	}
++	return NULL;
++}
++
+ static inline struct pkt *alloc_pkt(struct openconnect_info *vpninfo, int len)
+ {
+ 	int alloc_len = sizeof(struct pkt) + len;
++	struct pkt *pkt = pkt_q_take_fit(&vpninfo->free_queue, alloc_len);
+ 
+-	if (vpninfo->free_queue.head &&
+-	    vpninfo->free_queue.head->alloc_len >= alloc_len)
+-		return dequeue_packet(&vpninfo->free_queue);
++	if (pkt)
++		return pkt;
+ 
+ 	if (alloc_len < 2048)
+ 		alloc_len = 2048;
+ 
+-	struct pkt *pkt = malloc(alloc_len);
++	pkt = malloc(alloc_len);
+ 	if (pkt)
+ 		pkt->alloc_len = alloc_len;
+ 	return pkt;
+@@ -919,7 +945,7 @@
+ 	if (!pkt)
+ 		return;
+ 
+-	if (vpninfo->free_queue.count < vpninfo->max_qlen * 2)
++	if (vpninfo->free_queue.count < zx_pkt_pool_max)
+ 		requeue_packet(&vpninfo->free_queue, pkt);
+ 	else
+ 		free(pkt);

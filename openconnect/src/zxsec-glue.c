@@ -148,6 +148,24 @@ extern int oc_zxsec_gnutls_get_seq(void *session, uint64_t *read_seq,
 #endif
 	;
 
+/* CSTP pkt 复用池上限：openconnect-internal.h 的 free_pkt/alloc_pkt 使用它。
+ * 原版 free_queue 仅缓存 max_qlen*2 = 64 个 pkt，CSTP 满速时在途包远超 64，
+ * 每包都要 malloc(16KB)/free 并触发 musl heap 扩展/收缩（set_size/mmap ~8%）。
+ * 默认 512 个（约 8MB 常驻上限），ZX_PKT_POOL_MAX=<n> 可覆盖（0/非法忽略）。 */
+int zx_pkt_pool_max = 512;
+
+static void __attribute__((constructor)) zx_pkt_pool_init(void)
+{
+	const char *e = getenv("ZX_PKT_POOL_MAX");
+
+	if (e) {
+		int v = atoi(e);
+
+		if (v > 0)
+			zx_pkt_pool_max = v;
+	}
+}
+
 #define RX_DGRAM_MAX 32        /* 数据报批量上限（数组大小；实际受 arena 槽数限制） */
 #define RX_DGRAM_DEF 16        /* 默认数据报批量（= 记录批量下限，arena 够时放大）*/
 #define RX_RECS  ZXREC_MAX_BATCH /* 展开后单批记录上限（= 硬件 max_batch） */
@@ -3086,10 +3104,7 @@ void zx_tunwriter_pump(struct openconnect_info *vpninfo)
 	while (fl) {
 		struct pkt *next = fl->next;
 
-		if (vpninfo->free_queue.count < vpninfo->max_qlen * 2)
-			requeue_packet(&vpninfo->free_queue, fl);
-		else
-			free(fl);
+		free_pkt(vpninfo, fl);
 		fl = next;
 	}
 }
@@ -4013,6 +4028,8 @@ void zx_dp_start(struct openconnect_info *vpninfo)
 		/* 网卡中断统一跟 TX 线程核 CPU1（TX 攒批后最轻，
 		 * CSTP 下完全空闲），避免 NET_RX 撞 main/rxcrypt/tunwriter。 */
 		zx_net_irq_follow(vpninfo, "ZX_TX_THREAD_CPU");
+		vpn_progress(vpninfo, PRG_INFO,
+			     _("ZXSEC: pkt pool max=%d\n"), zx_pkt_pool_max);
 	}
 	zx_tunwriter_start(vpninfo);
 	zx_txworker_start(vpninfo);
