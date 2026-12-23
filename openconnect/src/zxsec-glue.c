@@ -380,6 +380,7 @@ struct zxsec_glue {
 	/* LuCI 遥测：方向级调用/字节计数（read/write 入口边界，主循环单线程）。
 	 * pkts 语义：DTLS = 数据报数（准）；CSTP = 读/写调用数（近似包数）。 */
 	unsigned long long st_dtls_tx_pkts, st_dtls_tx_bytes;
+	unsigned long long st_dtls_tx_dgrams;      /* 实际发出的 UDP 数据报数 */
 	unsigned long long st_dtls_rx_pkts, st_dtls_rx_bytes;
 	unsigned long long st_cstp_tx_pkts, st_cstp_tx_bytes;
 	unsigned long long st_cstp_rx_pkts, st_cstp_rx_bytes;
@@ -505,6 +506,7 @@ static void zxsec_stats_maybe_dump(void)
 		"uptime_ms=%lld\n"
 		"dtls_tx_pkts=%llu\n"
 		"dtls_tx_bytes=%llu\n"
+		"dtls_tx_dgrams=%llu\n"
 		"dtls_rx_pkts=%llu\n"
 		"dtls_rx_bytes=%llu\n"
 		"cstp_tx_pkts=%llu\n"
@@ -528,6 +530,7 @@ static void zxsec_stats_maybe_dump(void)
 		"cstp_bp_drops=%llu\n",
 		++g->st_seq, now - g->st_boot_ms,
 		g->st_dtls_tx_pkts, g->st_dtls_tx_bytes,
+		g->st_dtls_tx_dgrams,
 		g->st_dtls_rx_pkts, g->st_dtls_rx_bytes,
 		g->st_cstp_tx_pkts, g->st_cstp_tx_bytes,
 		g->st_cstp_rx_pkts, g->st_cstp_rx_bytes,
@@ -1169,6 +1172,129 @@ int zxsec_dtls_read(struct openconnect_info *vpninfo, unsigned char *buf,
 
 /* -------------------- TX -------------------- */
 
+/* DTLS 上行多记录合并进同一个 UDP 数据报。
+ * RFC 6347 允许一个数据报内封装多条 DTLS 记录；ocserv 下行已经在这么做
+ * （见 flatten_dtls 注释），客户端上行对称合并后，稀疏 ACK 攒批产生的
+ * 多条小记录只需一次 UDP 发送，削掉 sendmmsg 与内核 skb 的固定开销。
+ * ZX_TX_DGRAM_MERGE=0 关闭合并（回退每记录一个数据报）；
+ * ZX_TX_DGRAM_MAX 覆盖单报字节上限（默认 1400，留有公网 MTU 余量）。 */
+#define ZX_TX_DGRAM_MAX_DEF 1400
+#define ZX_TX_REC_PER_DGRAM 16
+
+struct zx_dgram_item {
+	struct iovec iov[2];
+	int niov;
+	size_t len;
+};
+
+static int zx_tx_dgram_merge_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		const char *e = getenv("ZX_TX_DGRAM_MERGE");
+
+		cached = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+	}
+	return cached;
+}
+
+static size_t zx_tx_dgram_max(void)
+{
+	static int cached = -1;
+
+	if (cached < 0) {
+		const char *e = getenv("ZX_TX_DGRAM_MAX");
+		long v = e ? atol(e) : ZX_TX_DGRAM_MAX_DEF;
+
+		if (v < 256)
+			v = 256;
+		if (v > 1472)
+			v = 1472;
+		cached = (int)v;
+	}
+	return (size_t)cached;
+}
+
+/* 把 n 条线上记录（每条 1~2 个 iov）打包成若干 UDP 数据报。
+ * iov_all 至少 2*RX_RECS 项；dgram_end[d] = 第 d 个数据报覆盖到的
+ * 记录索引+1（保序、连续），供 sendmmsg 部分发送后换算成功记录数。 */
+static int zx_dtls_pack_dgrams(const struct zx_dgram_item *items, int n,
+			       struct iovec *iov_all, struct mmsghdr *msg,
+			       int *dgram_end, size_t maxd, int merge)
+{
+	int d = 0, i = 0, used = 0;
+
+	while (i < n) {
+		int niov = 0, nrec = 0;
+		size_t sz = 0;
+
+		while (i < n && (merge ? (nrec < ZX_TX_REC_PER_DGRAM &&
+					  (sz + items[i].len <= maxd || nrec == 0))
+				       : (nrec == 0))) {
+			for (int k = 0; k < items[i].niov; k++)
+				iov_all[used++] = items[i].iov[k];
+			niov += items[i].niov;
+			sz += items[i].len;
+			nrec++;
+			i++;
+		}
+		memset(&msg[d], 0, sizeof(msg[d]));
+		msg[d].msg_hdr.msg_iov = &iov_all[used - niov];
+		msg[d].msg_hdr.msg_iovlen = (size_t)niov;
+		dgram_end[d] = i;
+		d++;
+	}
+	return d;
+}
+
+/* 发送已打包的数据报；返回成功发出的记录数（不是数据报数），
+ * 与上层按 pkt 回收/requeue 的语义保持一致。调用方持 dtls_tx_lock。 */
+static int zx_dtls_send_packed(int fd, struct mmsghdr *msg, int n_dgrams,
+			       const int *dgram_end)
+{
+	int sent = -1;
+
+	for (int tries = 0; tries < 100; tries++) {
+		sent = sendmmsg(fd, msg, (unsigned int)n_dgrams, MSG_DONTWAIT);
+		if (sent >= 0)
+			break;
+		if (errno != EAGAIN && errno != EWOULDBLOCK)
+			break;
+		{
+			struct pollfd pfd = { .fd = fd, .events = POLLOUT,
+					      .revents = 0 };
+
+			poll(&pfd, 1, 10);
+		}
+	}
+	if (sent > 0) {
+		g_zx.st_dtls_tx_dgrams += (unsigned long long)sent;
+		return dgram_end[sent - 1];
+	}
+	return sent;
+}
+
+/* 把 seal 输出的 wire[]（TX_IOV）或 dgram[]（回退）统一成发送项 */
+static void zx_dtls_prepare_items(int tx_iov, const struct zxrec_wire *wire,
+				  const struct iovec *dgram, int n,
+				  struct zx_dgram_item *items)
+{
+	for (int i = 0; i < n; i++) {
+		if (tx_iov) {
+			items[i].iov[0] = wire[i].hdr;
+			items[i].iov[1] = wire[i].body;
+			items[i].niov = 2;
+		} else {
+			items[i].iov[0] = dgram[i];
+			items[i].niov = 1;
+		}
+		items[i].len = 0;
+		for (int k = 0; k < items[i].niov; k++)
+			items[i].len += items[i].iov[k].iov_len;
+	}
+}
+
 /* 单条记录写（keepalive/DPD 等控制包），走 codec 保持 seq 一致。
  * 与 TX 线程共用 dtls_tx_rl，故 seal+send 期间持有 dtls_tx_lock。 */
 int zxsec_dtls_write(struct openconnect_info *vpninfo, void *buf, int len)
@@ -1312,7 +1438,8 @@ int zxsec_dtls_read_wait(struct openconnect_info *vpninfo, void *buf, int len,
 }
 
 /*
- * TX 批量：一次榨干 outgoing_queue（≤16 包）→ 一次 SUBMIT_BATCH → sendmmsg。
+ * TX 批量：一次榨干 outgoing_queue（≤RX_RECS 包）→ 一次 SUBMIT_BATCH
+ * → 多记录合并 UDP 数据报 → sendmmsg。
  * 返回值与原版循环语义兼容：>0 发送包数；0 = EAGAIN（已 requeue）；<0 错误。
  * 注意：DTLS 压缩启用时不做批量（deflate_pkt 是共享单缓冲），返回 -ENOSYS
  * 由调用方回退逐包路径。
@@ -1382,22 +1509,19 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
 		return -EIO;
 	}
 
-	memset(msg, 0, sizeof(msg));
-	if (g->tx_iov) {
-		for (int i = 0; i < n_wire; i++) {
-			msg[i].msg_hdr.msg_iov = &wire[i].hdr;
-			msg[i].msg_hdr.msg_iovlen = 2;
-		}
-		n_dgrams = n_wire;
-	} else {
-		for (int i = 0; i < n_dgrams; i++) {
-			msg[i].msg_hdr.msg_iov = &dgram[i];
-			msg[i].msg_hdr.msg_iovlen = 1;
-		}
-	}
+	{
+		int n_recs = g->tx_iov ? n_wire : n_dgrams;
+		int dgram_end[RX_RECS];
+		struct iovec iov_all[2 * RX_RECS];
+		struct zx_dgram_item items[RX_RECS];
 
-	sent = sendmmsg(vpninfo->dtls_fd, msg, (unsigned int)n_dgrams,
-			MSG_DONTWAIT);
+		zx_dtls_prepare_items(g->tx_iov, wire, dgram, n_recs, items);
+		n_dgrams = zx_dtls_pack_dgrams(items, n_recs, iov_all, msg,
+					       dgram_end, zx_tx_dgram_max(),
+					       zx_tx_dgram_merge_enabled());
+		sent = zx_dtls_send_packed(vpninfo->dtls_fd, msg, n_dgrams,
+					   dgram_end);
+	}
 	send_errno = errno;
 	pthread_mutex_unlock(&g->dtls_tx_lock);
 	if (sent < 0) {
@@ -3180,8 +3304,8 @@ static int zx_txthread_enabled(void)
 	return cached;
 }
 
-/* 在工作线程里加密并发送一批（≤RX_RECS 个）包。返回发送成功包数，
- * 失败返回负值（主循环据此触发 DTLS 重连）。 */
+/* 在工作线程里加密并发送一批（≤RX_RECS 条）记录，多条小记录合并进
+ * 同一 UDP 数据报。返回发送成功记录数，失败返回负值（主循环据此重连）。 */
 static int zx_txworker_send_batch(struct pkt **pkts, int np, int fd)
 {
 	struct zxsec_glue *g = &g_zx;
@@ -3220,31 +3344,17 @@ static int zx_txworker_send_batch(struct pkt **pkts, int np, int fd)
 		return -EIO;
 	}
 
-	memset(msg, 0, sizeof(msg));
-	if (g->tx_iov) {
-		for (int i = 0; i < n_wire; i++) {
-			msg[i].msg_hdr.msg_iov = &wire[i].hdr;
-			msg[i].msg_hdr.msg_iovlen = 2;
-		}
-		n_dgrams = n_wire;
-	} else {
-		for (int i = 0; i < n_dgrams; i++) {
-			msg[i].msg_hdr.msg_iov = &dgram[i];
-			msg[i].msg_hdr.msg_iovlen = 1;
-		}
-	}
+	{
+		int n_recs = g->tx_iov ? n_wire : n_dgrams;
+		int dgram_end[RX_RECS];
+		struct iovec iov_all[2 * RX_RECS];
+		struct zx_dgram_item items[RX_RECS];
 
-	for (int tries = 0; tries < 100; tries++) {
-		sent = sendmmsg(fd, msg, (unsigned int)n_dgrams, MSG_DONTWAIT);
-		if (sent >= 0)
-			break;
-		if (errno != EAGAIN && errno != EWOULDBLOCK)
-			break;
-		{
-			struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-
-			poll(&pfd, 1, 10);
-		}
+		zx_dtls_prepare_items(g->tx_iov, wire, dgram, n_recs, items);
+		n_dgrams = zx_dtls_pack_dgrams(items, n_recs, iov_all, msg,
+					       dgram_end, zx_tx_dgram_max(),
+					       zx_tx_dgram_merge_enabled());
+		sent = zx_dtls_send_packed(fd, msg, n_dgrams, dgram_end);
 	}
 	pthread_mutex_unlock(&g->dtls_tx_lock);
 	return sent;
