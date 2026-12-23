@@ -65,7 +65,9 @@ int  zxsec_cstp_write_wait(struct openconnect_info *vpninfo, void *buf, int len)
  * 可用环境变量手动指定）。
  * 各线程按自己的值独立设置（子线程不受主线程掩码限制）；掩码由内核按
  * 在线/允许 CPU 求交，全部无效时保持原亲和性。ZX_SEC_IRQ_FOLLOW=0 关闭
- * SEC 中断跟随。
+ * SEC 中断跟随。网卡中断（ethernet / idm-local）默认统一跟 TX 线程核
+ * CPU1（TX 攒批后负载最轻、CSTP 下空闲），避免 NET_RX 软中断撞上
+ * main/rxcrypt/tunwriter；ZX_NET_IRQ_FOLLOW=0 关闭，ZX_NET_IRQ_CPU 覆盖。
  */
 int  zx_tunwriter_enabled(void);
 int  zx_tunwriter_start(struct openconnect_info *vpninfo);
@@ -95,9 +97,11 @@ void zx_dp_stop(struct openconnect_info *vpninfo);
  * zxsec_dtls_write()，用 lock 保序。
  * 默认按系统允许 CPU 数自适应：>2 核开启（4 核 133），<=2 核关闭
  * （2 核上线程调度竞争抵消收益，只保留 tun 写线程）；可用
- * ZX_TX_THREAD=1/0 强制开启/关闭。可选绑核 ZX_TX_THREAD_CPU，
- * 4 核默认 main=2、tunwriter=3、tx=1（避开 0/1 中断/softirq 核，
- * SEC 中断跟随主线程 CPU=2）实测下行 245->310 Mbit/s。
+ * ZX_TX_THREAD=1/0 强制开启/关闭。重负载攒批：不足目标时最多再等
+ * ZX_TX_COALESCE_US（默认 150us，0 关闭）把稀疏到达的上行 ACK 并入
+ * 同一批 seal+sendmmsg，减少 SEC ioctl 与 UDP 发送次数。可选绑核
+ * ZX_TX_THREAD_CPU，4 核默认 main=2、tunwriter=3、tx=1（避开 0/1
+ * 中断/softirq 核，SEC 中断跟随主线程 CPU=2）实测下行 245->310 Mbit/s。
  */
 
 /*

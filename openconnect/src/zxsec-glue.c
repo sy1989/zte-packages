@@ -2791,6 +2791,69 @@ static void zx_sec_irq_follow(struct openconnect_info *vpninfo,
 			     irq, cpu);
 }
 
+/* 网卡接收中断与 NET_RX 软中断默认会随机落到 eth IRQ44(CPU0) 或
+ * idm-local IRQ47(CPU1)，造成吞吐大幅波动（DTLS 299–326，CSTP 325–487）。
+ * 实测把两条网卡中断固定到 TX 线程核 CPU1 最优：DTLS 稳定 340–342、
+ * CSTP 465–490；绑到 main(CPU0) 时 NET_RX 把 main 顶到 55% 反成新瓶颈
+ * （DTLS 仅 301），而 main 负责主循环与 ring pop、rxcrypt(CPU2) 与 SEC
+ * 中断同核、tunwriter(CPU3) 独占，都不宜叠 NET_RX。CSTP 下 CPU1 空闲。
+ * ZX_NET_IRQ_FOLLOW=0 关闭，ZX_NET_IRQ_CPU 可手动指定目标核。 */
+static void zx_net_irq_follow(struct openconnect_info *vpninfo,
+			      const char *cpuenv)
+{
+	const char *cpu;
+	const char *en = getenv("ZX_NET_IRQ_FOLLOW");
+	const char *names[] = { "19000000.ethernet", "zx279133-idm-local" };
+	FILE *f;
+	char line[512], path[64], buf[64];
+	int bound = 0;
+
+	if (en && en[0] == '0' && en[1] == '\0')
+		return;
+	cpu = getenv("ZX_NET_IRQ_CPU");
+	if (!cpu || !*cpu)
+		cpu = zx_affinity_spec(cpuenv);
+	if (!cpu || !*cpu)
+		return;
+	snprintf(buf, sizeof(buf), "%s", cpu);
+	f = fopen("/proc/interrupts", "r");
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		char *colon;
+		int k, irq;
+		int match = 0;
+
+		for (k = 0; k < (int)(sizeof(names) / sizeof(names[0])); k++) {
+			if (strstr(line, names[k])) {
+				match = 1;
+				break;
+			}
+		}
+		if (!match)
+			continue;
+		colon = strchr(line, ':');
+		if (!colon)
+			continue;
+		*colon = '\0';
+		irq = atoi(line);
+		if (irq < 0)
+			continue;
+		snprintf(path, sizeof(path), "/proc/irq/%d/smp_affinity_list", irq);
+		FILE *out = fopen(path, "w");
+		if (out) {
+			fputs(buf, out);
+			fclose(out);
+			bound++;
+		}
+	}
+	fclose(f);
+	if (vpninfo && bound)
+		vpn_progress(vpninfo, PRG_INFO,
+			     _("ZXSEC: %d net irq(s) bound to CPU %s\n"),
+			     bound, buf);
+}
+
 static void *zx_tunwriter_fn(void *arg)
 {
 	struct zx_tunwriter *tw = arg;
@@ -3046,6 +3109,17 @@ void zx_tunwriter_pump(struct openconnect_info *vpninfo)
  */
 #define ZX_TXW_MAXQ 128
 
+/* TX 攒批：下行 TCP 满速时上行 ACK 稀疏到达，若 TX 线程每次被唤醒就
+ * seal+sendmmsg，每 1–2 个 ACK 都要一次 SEC ioctl + 一次 UDP 发送，实测
+ * txcrypt 烧掉 0.6 core（sendmsg 占该线程 86%）。重负载时最多再等
+ * ZX_TX_COALESCE_US（默认 150us，0 关闭）把后续 ACK 并进同一批，
+ * 减少 ioctl/sendmmsg 次数；空闲/低负载不等待，不增加交互延迟。 */
+#define ZX_TX_COALESCE_US_DEF 150
+#define ZX_TX_COALESCE_US_MAX 1000
+#define ZX_TX_TARGET          8
+#define ZX_TX_HEAVY_GAP_US    5000
+#define ZX_TX_HEAVY_THRESH    2
+
 struct zx_txworker {
 	pthread_mutex_t lock;
 	pthread_cond_t cond;
@@ -3060,6 +3134,9 @@ struct zx_txworker {
 	unsigned long long done_pkts, done_bytes, drop_pkts;
 	int err;                    /* 供主循环感知的重连错误（负 errno） */
 	unsigned long gen;          /* flush 递增，旧批次错误不污染新连接 */
+	long long last_push_us;     /* 最近一次入队时间（重负载判定） */
+	int heavy;                  /* 连续密集入队计数 */
+	long coalesce_us;           /* ZX_TX_COALESCE_US */
 };
 
 static struct zx_txworker g_txw = {
@@ -3178,6 +3255,8 @@ static void *zx_txworker_fn(void *arg)
 			pthread_mutex_unlock(&tw->lock);
 			break;
 		}
+		gen = tw->gen;
+		fd = tw->fd;
 		p = tw->head;
 		while (p && np < RX_RECS) {
 			pkts[np++] = p;
@@ -3192,8 +3271,40 @@ static void *zx_txworker_fn(void *arg)
 			tw->qcount -= np;
 		}
 		prev->next = NULL;
-		fd = tw->fd;
-		gen = tw->gen;
+
+		/* 重负载攒批：不足目标且最近密集入队时，等一小段时间把
+		 * 后续 ACK 并入同一批，减少 SEC ioctl 与 sendmmsg 次数。 */
+		if (np < ZX_TX_TARGET && tw->coalesce_us > 0 &&
+		    tw->heavy >= ZX_TX_HEAVY_THRESH &&
+		    zxsec_now_us() - tw->last_push_us < ZX_TX_HEAVY_GAP_US &&
+		    !tw->quit && tw->gen == gen) {
+			struct timespec ts;
+			int start = np;
+
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_nsec += tw->coalesce_us * 1000;
+			if (ts.tv_nsec >= 1000000000L) {
+				ts.tv_sec++;
+				ts.tv_nsec -= 1000000000L;
+			}
+			(void)pthread_cond_timedwait(&tw->cond, &tw->lock, &ts);
+			if (tw->gen != gen) {
+				pkts[np - 1]->next = tw->freelist;
+				tw->freelist = pkts[0];
+				tw->freecount += np;
+				pthread_mutex_unlock(&tw->lock);
+				continue;
+			}
+			while (tw->head && np < RX_RECS) {
+				pkts[np++] = tw->head;
+				tw->head = tw->head->next;
+			}
+			if (!tw->head)
+				tw->tail = NULL;
+			tw->qcount -= (np - start);
+			if (np > 0)
+				pkts[np - 1]->next = NULL;
+		}
 		pthread_mutex_unlock(&tw->lock);
 
 		sent = zx_txworker_send_batch(pkts, np, fd);
@@ -3222,11 +3333,25 @@ static void *zx_txworker_fn(void *arg)
 static int zx_txworker_start(struct openconnect_info *vpninfo)
 {
 	struct zx_txworker *tw = &g_txw;
+	const char *e = getenv("ZX_TX_COALESCE_US");
+	long us = ZX_TX_COALESCE_US_DEF;
+
+	if (e) {
+		long v = atol(e);
+		if (v < 0)
+			v = 0;
+		if (v > ZX_TX_COALESCE_US_MAX)
+			v = ZX_TX_COALESCE_US_MAX;
+		us = v;
+	}
 
 	if (!zx_txthread_enabled() || tw->started)
 		return 0;
 
 	pthread_mutex_lock(&tw->lock);
+	tw->coalesce_us = us;
+	tw->heavy = 0;
+	tw->last_push_us = 0;
 	tw->quit = 0;
 	tw->head = tw->tail = NULL;
 	tw->qcount = 0;
@@ -3304,6 +3429,8 @@ static void zx_txworker_flush(void)
 	tw->freelist = NULL;
 	tw->freecount = 0;
 	tw->err = 0;
+	tw->heavy = 0;
+	tw->last_push_us = 0;
 	pthread_mutex_unlock(&tw->lock);
 
 	for (; p; p = next) {
@@ -3361,6 +3488,7 @@ static int zx_txworker_handoff(struct openconnect_info *vpninfo)
 	}
 	if (move_head) {
 		int was_empty = (tw->head == NULL);
+		long long now_us = zxsec_now_us();
 
 		if (!tw->head)
 			tw->head = move_head;
@@ -3368,6 +3496,13 @@ static int zx_txworker_handoff(struct openconnect_info *vpninfo)
 			tw->tail->next = move_head;
 		tw->tail = move_tail;
 		tw->qcount += nmove;
+		if (now_us - tw->last_push_us < ZX_TX_HEAVY_GAP_US) {
+			if (tw->heavy < 8)
+				tw->heavy++;
+		} else {
+			tw->heavy = 1;
+		}
+		tw->last_push_us = now_us;
 		if (was_empty)
 			pthread_cond_signal(&tw->cond);
 	}
@@ -3875,6 +4010,9 @@ void zx_dp_start(struct openconnect_info *vpninfo)
 		zx_sec_irq_follow(vpninfo,
 				  zx_rxthread_enabled() ? "ZX_RX_THREAD_CPU"
 							: "ZX_MAIN_CPU");
+		/* 网卡中断统一跟 TX 线程核 CPU1（TX 攒批后最轻，
+		 * CSTP 下完全空闲），避免 NET_RX 撞 main/rxcrypt/tunwriter。 */
+		zx_net_irq_follow(vpninfo, "ZX_TX_THREAD_CPU");
 	}
 	zx_tunwriter_start(vpninfo);
 	zx_txworker_start(vpninfo);
