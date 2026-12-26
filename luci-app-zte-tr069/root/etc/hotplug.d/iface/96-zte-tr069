@@ -20,4 +20,8 @@ for d in default "${DEVICE:-}" tr069_wan; do
 		echo 0 > "/proc/sys/net/ipv4/conf/$d/rp_filter" 2>/dev/null || true
 done
 
+# Refresh cached live vendor parameter values on interface state changes
+# (lease IP / DNS / IPv6 may have changed).
+[ -x /usr/sbin/zte-vendor-collect ] && /usr/sbin/zte-vendor-collect >/dev/null 2>&1 || true
+
 exit 0

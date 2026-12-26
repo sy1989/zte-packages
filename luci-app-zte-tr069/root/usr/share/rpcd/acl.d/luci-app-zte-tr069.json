@@ -12,6 +12,7 @@
 			},
 			"file": {
 				"/usr/sbin/zte-tr069-ctl probe": [ "exec" ],
+				"/usr/sbin/zte-tr069-ctl refresh-live": [ "exec" ],
 				"/var/run/zte-tr069/lease.env": [ "read" ]
 			}
 		},

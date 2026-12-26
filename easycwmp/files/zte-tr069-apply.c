@@ -14,8 +14,10 @@
  *     ManagementServer entries below;
  *   - vendor mode (--vendor <param> <value>): accepts only a TR-098 path that
  *     already exists as a 'vendor_param' section in /etc/config/tr069 with
- *     recv=1; the value is written to that section's fixed 'value' option.
- *     No free-form UCI path, no section creation, no shell, no exec.
+ *     recv=1 and mode!='live'; the value is written to that section's fixed
+ *     'value' option. Live rows are read-only because their reported value
+ *     comes from the root-side runtime cache. No free-form UCI path, no
+ *     section creation, no shell, no exec.
  *   - only the 'easycwmp' and 'tr069' UCI packages are ever touched.
  *
  * Invocation:
@@ -169,15 +171,18 @@ static int vendor_write(const char *param, const char *value)
 
 	uci_foreach_element(&pkg->sections, e) {
 		struct uci_section *s = uci_to_section(e);
-		const char *path, *recv;
+		const char *path, *recv, *mode;
 
 		if (strcmp(s->type, "vendor_param") != 0)
 			continue;
 		path = uci_lookup_option_string(ctx, s, "path");
 		recv = uci_lookup_option_string(ctx, s, "recv");
+		mode = uci_lookup_option_string(ctx, s, "mode");
 		if (!path || strcmp(path, param) != 0)
 			continue;
 		if (!recv || strcmp(recv, "1") != 0)
+			continue;
+		if (mode && !strcmp(mode, "live"))
 			continue;
 		snprintf(section, sizeof(section), "%s", s->e.name);
 		break;

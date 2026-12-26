@@ -10,10 +10,14 @@
 # 'vendor_param':
 #   option path  'InternetGatewayDevice.X_CT-COM_UserInfo.UserName'
 #   option type  'xsd:string'
-#   option value '...'        # value REPORTED to the ACS
+#   option value '...'        # manual value / fallback reported to the ACS
 #   option send  '0|1'        # 1 = include in Inform (forcedinform)
 #   option recv  '0|1'        # 1 = writable; ACS writes go through the
-#                             # restricted setuid helper which re-checks recv.
+#                             # restricted setuid helper which re-checks recv
+#                             # and rejects mode=live rows.
+#   option mode  'manual|live'# live = report cached real runtime value for
+#                             # 'source' (zte-vendor-collect -> vendor-live.json)
+#   option source '...'       # whitelisted source key (live only)
 #
 # This file is sourced by easycwmp.sh from /usr/share/easycwmp/functions/.
 
@@ -51,6 +55,11 @@ zte_vendor_set() {
 
 zte_vendor_register_one() {
 	local cfg="$1" path type send recv perm setcmd forced
+	# Section name is interpolated into getcmd/setcmd; allow only UCI-safe names.
+	case "$cfg" in
+		*[!A-Za-z0-9_]*) return 0 ;;
+		'') return 0 ;;
+	esac
 	path="$(config_get "$cfg" path)"
 	type="$(config_get "$cfg" type "xsd:string")"
 	send="$(config_get "$cfg" send 0)"
@@ -66,7 +75,9 @@ zte_vendor_register_one() {
 	fi
 	forced=""
 	[ "$send" = "1" ] && forced="1"
-	common_execute_method_param "$path" "$perm" "$UCI_GET tr069.$cfg.value" "$setcmd" "$type" "$forced"
+	# Value resolver reads the root-collected live cache for mode=live rows,
+	# falling back to the manual 'value' option. See zte-vendor-get.
+	common_execute_method_param "$path" "$perm" "/usr/sbin/zte-vendor-get $cfg" "$setcmd" "$type" "$forced"
 }
 
 entry_execute_method_root_vendor() {

@@ -94,6 +94,9 @@ ifeq ($(CONFIG_EASYCWMP_SCRIPTS_FULL),y)
 	# getuid()==3000 and a fixed whitelist are enforced inside the binary.
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/zte-tr069-apply $(1)/usr/sbin/zte-tr069-apply
 	chmod 4755 $(1)/usr/sbin/zte-tr069-apply
+	# Unprivileged value resolver for live vendor parameters (reads the
+	# root-collected /var/run/zte-tr069/vendor-live.json cache).
+	$(INSTALL_BIN) ./files/zte-vendor-get $(1)/usr/sbin/zte-vendor-get
 endif
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) $(PKG_BUILD_DIR)/ext/openwrt/config/easycwmp $(1)/etc/config

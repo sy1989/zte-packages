@@ -282,13 +282,12 @@ return view.extend({
 	},
 
 	buildVendorCard: function(p, container, map) {
-		var self = this;
 		var catalog = (p.vendor_catalog && Array.isArray(p.vendor_catalog.params)) ? p.vendor_catalog.params : [];
 		var vendors = (p.vendor_catalog && p.vendor_catalog.vendors) ? p.vendor_catalog.vendors : {};
 		var current = {};
 		(p.vendor_params || []).forEach(function(e) { current[e.path] = e; });
 
-		var sendBox = {}, recvBox = {}, valInput = {}, rowMap = {};
+		var sendBox = {}, recvBox = {}, valInput = {}, modeBox = {}, liveCell = {}, rowMap = {};
 		var rows = [];
 
 		function mkCheck(checked) {
@@ -296,17 +295,46 @@ return view.extend({
 				'style': 'width:auto;margin:0;' });
 		}
 
+		function applyMode(id) {
+			var live = modeBox[id].value === 'live';
+			recvBox[id].disabled = live;
+			if (live)
+				recvBox[id].checked = false;
+			valInput[id].disabled = live;
+			valInput[id].title = live ? _('实时模式下此项仅作数据源不可用时的回退值') : '';
+		}
+
 		catalog.forEach(function(param) {
 			var cur = current[param.path] || {};
+			var isLive = param.live === 1 && !!param.source;
+			var mode = (cur.mode === 'live' && isLive) ? 'live' : 'manual';
 			var send = mkCheck(cur.send === '1');
-			var recv = mkCheck(cur.recv === '1');
+			var recv = mkCheck((cur.recv === '1') && mode !== 'live');
 			var val = E('input', {
 				'type': 'text', 'class': 'cbi-input-text', 'value': cur.value || '',
-				'style': 'width:100%;min-width:140px;', 'placeholder': _('上报值')
+				'style': 'width:100%;min-width:120px;', 'placeholder': _('手动/回退值')
 			});
+			var modeSel = E('select', {
+				'class': 'cbi-input-select', 'style': 'width:auto;margin:0;min-width:76px;'
+			}, isLive ? [
+				E('option', { 'value': 'manual' }, _('手动')),
+				E('option', { 'value': 'live' }, _('实时'))
+			] : [
+				E('option', { 'value': 'manual', 'disabled': true }, _('仅手动'))
+			]);
+			modeSel.value = mode;
+			var liveLabel = E('span', {
+				'style': 'color:var(--text-color-secondary);word-break:break-all;'
+			}, cur.live_value || (isLive ? _('(暂无)') : '-'));
+
 			sendBox[param.id] = send;
 			recvBox[param.id] = recv;
 			valInput[param.id] = val;
+			modeBox[param.id] = modeSel;
+			liveCell[param.id] = liveLabel;
+
+			modeSel.addEventListener('change', function() { applyMode(param.id); });
+			applyMode(param.id);
 
 			var tr = E('tr', { 'data-vendor': param.vendor }, [
 				E('td', { 'style': 'padding:3px 8px;text-align:center;white-space:nowrap;' }, [
@@ -315,9 +343,11 @@ return view.extend({
 				E('td', { 'style': 'padding:3px 8px;text-align:center;white-space:nowrap;' }, [
 					recv, E('label', {}, _('接收'))
 				]),
+				E('td', { 'style': 'padding:3px 8px;white-space:nowrap;' }, modeSel),
 				E('td', { 'style': 'padding:3px 8px;word-break:break-all;' }, param.path),
 				E('td', { 'style': 'padding:3px 8px;white-space:nowrap;color:var(--text-color-secondary);' }, param.type || 'xsd:string'),
 				E('td', { 'style': 'padding:3px 8px;' }, val),
+				E('td', { 'style': 'padding:3px 8px;max-width:180px;' }, liveLabel),
 				E('td', { 'style': 'padding:3px 8px;color:var(--text-color-secondary);' }, param.desc || '')
 			]);
 			rowMap[param.id] = tr;
@@ -325,7 +355,7 @@ return view.extend({
 		});
 
 		if (!rows.length)
-			rows.push(E('tr', {}, [ E('td', { 'colspan': '6', 'style': 'padding:6px 0;color:var(--text-color-secondary);' },
+			rows.push(E('tr', {}, [ E('td', { 'colspan': '8', 'style': 'padding:6px 0;color:var(--text-color-secondary);' },
 				_('未找到私有参数目录（/usr/share/zte-tr069/vendor-params.json 缺失）')) ]));
 
 		var vendorFilter = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:200px;margin:0 6px 6px 0;' }, [
@@ -343,6 +373,8 @@ return view.extend({
 			catalog.forEach(function(param) {
 				if (vendorFilter.value && param.vendor !== vendorFilter.value)
 					return;
+				if (which === 'recv' && modeBox[param.id].value === 'live')
+					return;
 				(which === 'send' ? sendBox : recvBox)[param.id].checked = state;
 			});
 		}
@@ -351,16 +383,19 @@ return view.extend({
 			var sectionIds = {};
 			catalog.forEach(function(param) {
 				var s = sendBox[param.id].checked ? '1' : '0';
-				var r = recvBox[param.id].checked ? '1' : '0';
+				var mode = modeBox[param.id].value;
+				var r = (recvBox[param.id].checked && mode !== 'live') ? '1' : '0';
 				var v = valInput[param.id].value || '';
 				var sec = 'vendor_' + param.id;
-				if (s === '1' || r === '1' || v !== '') {
+				if (s === '1' || r === '1' || v !== '' || mode === 'live') {
 					uci.set('tr069', sec, 'vendor_param');
 					uci.set('tr069', sec, 'path', param.path);
 					uci.set('tr069', sec, 'type', param.type || 'xsd:string');
 					uci.set('tr069', sec, 'value', v);
 					uci.set('tr069', sec, 'send', s);
 					uci.set('tr069', sec, 'recv', r);
+					uci.set('tr069', sec, 'mode', mode);
+					uci.set('tr069', sec, 'source', (mode === 'live' && param.source) ? param.source : '');
 					sectionIds[sec] = true;
 				}
 			});
@@ -370,6 +405,8 @@ return view.extend({
 					uci.delete('tr069', e.section);
 			});
 			return uci.save().then(function() {
+				return fs.exec('/usr/sbin/zte-tr069-ctl', [ 'refresh-live' ]).catch(function() {});
+			}).then(function() {
 				if (restart)
 					return callRcInit('easycwmpd', 'restart');
 			}).then(function() {
@@ -380,29 +417,51 @@ return view.extend({
 			});
 		}
 
+		function refreshLive() {
+			return fs.exec('/usr/sbin/zte-tr069-ctl', [ 'refresh-live' ]).then(function(res) {
+				var raw = (res && typeof res.stdout === 'string') ? res.stdout.trim() : '';
+				var data = raw ? JSON.parse(raw) : {};
+				var byPath = {};
+				(data.vendor_params || []).forEach(function(e) { byPath[e.path] = e; });
+				catalog.forEach(function(param) {
+					var e = byPath[param.path];
+					var txt = (e && e.live_value) ? e.live_value : (param.live === 1 ? _('(暂无)') : '-');
+					liveCell[param.id].textContent = txt;
+				});
+				ui.addNotification(null, E('p', {}, _('实时值已刷新。')), 'info');
+			}).catch(function(err) {
+				ui.addNotification(null, E('p', {}, _('刷新失败：%s').format(err)), 'danger');
+			});
+		}
+
 		return E('fieldset', { 'class': 'cbi-section' }, [
-			E('legend', {}, _('厂商私有参数（发送 / 接收）')),
+			E('legend', {}, _('厂商私有参数（发送 / 接收 / 取值来源）')),
 			E('div', { 'style': 'padding:4px 10px;' }, [
 				E('div', { 'style': 'color:var(--text-color-secondary);margin-bottom:8px;line-height:1.5;' },
 					_('目录来自中兴 HX5/G7615 与烽火 HG5382A 原厂固件的 X_CT-COM_* / X_FH_* 参数。' +
 					  '勾选“发送”后该参数会随 Inform 上报、ACS 也能读取；勾选“接收”后 ACS 下发的 ' +
-					  'SetParameterValues 会被写入“上报值”栏（每项独立开关，默认全部关闭）。' +
-					  '上报值由你填写，不会读取光猫真实运行状态。')),
+					  'SetParameterValues 会被写入“手动/回退值”栏（默认全部关闭）。' +
+					  '逐行可选“手动”（上报手填值）或“实时”（由 root 采集器读取系统真实运行数据并缓存，' +
+					  'easycwmpd 只读缓存；无实时源或数据暂不可用时会回退到手填值）。' +
+					  '实时行禁止 ACS 写入。')),
 				E('div', { 'style': 'margin-bottom:8px;' }, [
 					vendorFilter,
 					btn(_('全选发送'), false, function() { setAll('send', true); }),
 					btn(_('取消发送'), false, function() { setAll('send', false); }),
 					btn(_('全选接收'), false, function() { setAll('recv', true); }),
-					btn(_('取消接收'), false, function() { setAll('recv', false); })
+					btn(_('取消接收'), false, function() { setAll('recv', false); }),
+					btn(_('刷新实时值'), false, refreshLive)
 				]),
 				E('div', { 'style': 'overflow-x:auto;' }, [
 					E('table', { 'style': 'width:100%;border-collapse:collapse;' }, [
 						E('thead', {}, E('tr', {}, [
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('发送')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('接收')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('来源')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('参数路径')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('类型')),
-							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('上报值 / 接收值')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('手动 / 回退值')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('当前实时值')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('说明'))
 						])),
 						E('tbody', {}, rows)

@@ -200,6 +200,8 @@ apply() {
 	/etc/init.d/network reload >/dev/null 2>&1 || true
 	# restart easycwmpd so procd re-launches it under the dedicated UID
 	/etc/init.d/easycwmpd restart >/dev/null 2>&1 || true
+	# refresh cached live vendor parameter values as root
+	[ -x /usr/sbin/zte-vendor-collect ] && /usr/sbin/zte-vendor-collect >/dev/null 2>&1 || true
 	log "TR069 channel applied: dev=$subif vlan=$vlan table=$tbl uid=$uid PROCESS-ISOLATED"
 }
 
@@ -235,7 +237,7 @@ probe() {
 	local periodic iptv_vlan dp v seen="" vlans="" lease_file
 	local ip gw dns dev opt43 opt43_text acs_opt43 suggest_vlan suggest_acs
 	local capture_file acs_downlink="" line auto_apply acs_suggest_port="" pline pport
-	local vendor_catalog="" vendor_cfg="" vsec vpath vtype vvalue vsend vrecv
+	local vendor_catalog="" vendor_cfg="" vsec vpath vtype vvalue vsend vrecv vmode vsrc vlive cache_file=""
 
 	pon_dev="$(resolve_wan_dev)"
 	factory_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
@@ -346,14 +348,21 @@ EOF
 	fi
 	case "$vendor_catalog" in \{*\}) ;; *) vendor_catalog='{"vendors":{},"params":[]}' ;; esac
 	printf '  "vendor_catalog": %s,\n' "$vendor_catalog"
-	# Current vendor_param sections (send/recv/value) from UCI
+	# Current vendor_param sections (send/recv/value/mode/source) from UCI
+	cache_file="/var/run/zte-tr069/vendor-live.json"
 	for vsec in $(uci -q show tr069 2>/dev/null | sed -n 's/^tr069\.\([A-Za-z0-9_]*\)=vendor_param$/\1/p'); do
 		vpath="$(uci -q get "tr069.$vsec.path" 2>/dev/null)"
 		vtype="$(uci -q get "tr069.$vsec.type" 2>/dev/null)"
 		vvalue="$(uci -q get "tr069.$vsec.value" 2>/dev/null)"
 		vsend="$(uci -q get "tr069.$vsec.send" 2>/dev/null)"
 		vrecv="$(uci -q get "tr069.$vsec.recv" 2>/dev/null)"
-		vendor_cfg="${vendor_cfg:+${vendor_cfg},}{\"section\":\"$(json_escape "$vsec")\",\"path\":\"$(json_escape "$vpath")\",\"type\":\"$(json_escape "$vtype")\",\"value\":\"$(json_escape "$vvalue")\",\"send\":\"$(json_escape "$vsend")\",\"recv\":\"$(json_escape "$vrecv")\"}"
+		vmode="$(uci -q get "tr069.$vsec.mode" 2>/dev/null || printf 'manual')"
+		vsrc="$(uci -q get "tr069.$vsec.source" 2>/dev/null)"
+		vlive=""
+		if [ -f "$cache_file" ]; then
+			vlive="$(sed -n 's/.*"'"$vsec"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$cache_file" | head -n 1)"
+		fi
+		vendor_cfg="${vendor_cfg:+${vendor_cfg},}{\"section\":\"$(json_escape "$vsec")\",\"path\":\"$(json_escape "$vpath")\",\"type\":\"$(json_escape "$vtype")\",\"value\":\"$(json_escape "$vvalue")\",\"send\":\"$(json_escape "$vsend")\",\"recv\":\"$(json_escape "$vrecv")\",\"mode\":\"$(json_escape "$vmode")\",\"source\":\"$(json_escape "$vsrc")\",\"live_value\":\"$(json_escape "$vlive")\"}"
 	done
 	printf '  "vendor_params": [%s],\n' "$vendor_cfg"
 	# Credential-free ISP/province presets extracted from ZTE stock default XMLs
@@ -375,6 +384,10 @@ case "${1:-}" in
 	apply)  apply ;;
 	disable) disable ;;
 	probe)  probe ;;
-	*) echo "Usage: $0 {boot|apply|disable|probe}" >&2; exit 1 ;;
+	refresh-live)
+		[ -x /usr/sbin/zte-vendor-collect ] && /usr/sbin/zte-vendor-collect >/dev/null 2>&1 || true
+		probe
+		;;
+	*) echo "Usage: $0 {boot|apply|disable|probe|refresh-live}" >&2; exit 1 ;;
 esac
 exit 0

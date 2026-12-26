@@ -1,0 +1,202 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# zte-vendor-collect - root-side live data collector for TR069 vendor params.
+#
+# Walks /etc/config/tr069 'vendor_param' sections that have mode=live and a
+# known 'source' key, resolves each key from real runtime state (UCI config,
+# DHCP lease, ip/ifstatus, sysfs, zte-ponctl) and writes a small JSON cache:
+#
+#   /var/run/zte-tr069/vendor-live.json   {"vendor_<id>":"<value>", ...}
+#
+# The cache is mode 0644 so easycwmpd (UID 3000) can read it via
+# /usr/sbin/zte-vendor-get without any privilege escalation. This script is
+# deliberately non-generic: source keys come from a fixed case whitelist, no
+# command text ever comes from UCI or the network.
+#
+# Usage: zte-vendor-collect [--loop <seconds>]
+
+OUT_DIR="/var/run/zte-tr069"
+OUT="$OUT_DIR/vendor-live.json"
+TMP="$OUT.tmp.$$"
+
+json_escape() {
+	local s="${1:-}"
+	s="$(printf '%s' "$s" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' -e 's/\r/ /g')"
+	printf '%s' "$s"
+}
+
+# Single-line, printable-only, bounded value. Values go into both a JSON line
+# and an easycwmp Inform parameter, so newlines and control bytes are unsafe.
+sanitize() {
+	tr -d '\000-\010\013\014\016-\037\177' | tr '\n\r\t' '   ' | cut -c1-256
+}
+
+uci_get() {
+	local v
+	v="$(uci -q get "$1" 2>/dev/null)" || return 1
+	[ -n "$v" ] || return 1
+	printf '%s' "$v" | sanitize
+}
+
+# --- PON sysfs / zte-ponctl probing (best effort; empty when unavailable) ---
+PON_DEV="$(uci -q get network.wan.device 2>/dev/null || true)"
+PON_DEV="${PON_DEV%%.*}"
+[ -n "$PON_DEV" ] || PON_DEV="pon"
+
+pon_sysfs_field() {
+	local pat="$1" d f val
+	for d in /sys/class/pon /sys/class/pon/* \
+	         /sys/bus/platform/drivers/zx279133-pon/* \
+	         /sys/devices/platform/*pon* /sys/devices/platform/*pon*/*; do
+		[ -d "$d" ] || continue
+		for f in "$d"/*; do
+			[ -f "$f" ] || continue
+			case "${f##*/}" in
+				$pat)
+					val="$(head -n 1 "$f" 2>/dev/null | sanitize)"
+					[ -n "$val" ] && { printf '%s' "$val"; return 0; }
+					;;
+			esac
+		done
+	done
+	return 1
+}
+
+pon_ctl_field() {
+	local key="$1" txt val
+	[ -x /usr/sbin/zte-ponctl ] || return 1
+	txt="$(/usr/sbin/zte-ponctl status 2>/dev/null || true)"
+	[ -n "$txt" ] || return 1
+	val="$(printf '%s' "$txt" | grep -oE "\"$key\"[[:space:]]*:[[:space:]]*\"?[^,}\" ]+" | head -n 1 | sed -e 's/.*:[[:space:]]*//' -e 's/^"//' | sanitize)"
+	[ -n "$val" ] && { printf '%s' "$val"; return 0; }
+	return 1
+}
+
+pon_field() {
+	local pat="$1" key="$2" val
+	val="$(pon_sysfs_field "$pat")" || val="$(pon_ctl_field "$key")" || true
+	printf '%s' "$val"
+}
+
+# --- Network runtime values ---
+ipv6_addr() {
+	ip -6 addr show scope global 2>/dev/null | awk '/inet6 / { print $2; exit }' | cut -d/ -f1
+}
+
+ipv6_prefix() {
+	ip -6 addr show scope global 2>/dev/null | awk '/inet6 / { print $2; exit }' | cut -d/ -f2
+}
+
+ipv6_gateway() {
+	ip -6 route show default 2>/dev/null | awk '/via / { print $3; exit }'
+}
+
+ipv6_dns() {
+	grep -E '^nameserver[[:space:]]+[0-9a-fA-F:]+:' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | tr '\n' ' ' | sed 's/ $//'
+}
+
+ipv6_domain() {
+	awk '/^(domain|search)[[:space:]]/ { $1=""; sub(/^ /, ""); print; exit }' /etc/resolv.conf 2>/dev/null
+}
+
+lease_field() {
+	local k="$1" f="/var/run/zte-tr069/lease.env"
+	[ -f "$f" ] || return 1
+	sed -n "s/^$k=//p" "$f" | head -n 1 | sanitize
+}
+
+# Connection Request path as seen in the most recent ACS ConnectionRequestURL.
+cr_path() {
+	local f="/var/run/zte-tr069/acs_commands.jsonl" url path
+	if [ -f "$f" ]; then
+		url="$(grep -E '"parameter"[[:space:]]*:[[:space:]]*"[^"]*ConnectionRequestURL"' "$f" 2>/dev/null | tail -n 1 | grep -oE '"argument"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -e 's/.*:"//' -e 's/"$//')"
+		if [ -n "$url" ]; then
+			path="$(printf '%s' "$url" | sed -e 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##' -e 's#^[^/]*/##')"
+			[ -n "$path" ] && { printf '/%s' "$path"; return 0; }
+		fi
+	fi
+	printf '/'
+}
+
+# Resolve a whitelisted source key to a real runtime value.
+resolve_source() {
+	case "$1" in
+		acs.username)        uci_get easycwmp.@acs[0].username ;;
+		acs.password)        uci_get easycwmp.@acs[0].password ;;
+		local.port)          uci_get easycwmp.@local[0].port ;;
+		local.interface)     uci_get easycwmp.@local[0].interface ;;
+		local.cr_path)       cr_path ;;
+		dev.product_class)   uci_get easycwmp.@device[0].product_class ;;
+		iptv.vlan_id)        uci_get zte_iptv.main.vlan_id ;;
+		net.ipmode)
+			if [ -n "$(ipv6_addr)" ]; then printf 'IPv4/IPv6'; else printf 'IPv4'; fi
+			;;
+		net.ipv6_addr)       ipv6_addr | sanitize ;;
+		net.ipv6_prefix)     ipv6_prefix | sanitize ;;
+		net.ipv6_gateway)    ipv6_gateway | sanitize ;;
+		net.ipv6_dns)        ipv6_dns | sanitize ;;
+		net.ipv6_domain)     ipv6_domain | sanitize ;;
+		net.ipv6_connstatus)
+			if [ -n "$(ipv6_addr)" ]; then printf 'Connected'; else printf 'Disconnected'; fi
+			;;
+		net.dslite_enable)
+			[ "$(uci_get network.wan.proto)" = "dslite" ] && printf '1' || printf '0'
+			;;
+		net.lan_device)
+			uci_get network.lan.device || uci_get network.lan.ifname
+			;;
+		net.lan_dhcp_enable)
+			[ "$(uci_get dhcp.lan.ignore)" = "1" ] && printf '0' || printf '1'
+			;;
+		pon.rxpower)   pon_field '*rx*power*|*rxpower*' rx_power ;;
+		pon.txpower)   pon_field '*tx*power*|*txpower*' tx_power ;;
+		pon.bias)      pon_field '*bias*' bias_current ;;
+		pon.voltage)   pon_field '*volt*' voltage ;;
+		pon.temp)      pon_field '*temp*' temperature ;;
+		pon.status)    pon_field '*status*' status ;;
+		pon.reg_state) pon_field '*reg*state*|*reg_state*' pon_reg_state ;;
+		pon.fiber_state) pon_field '*fiber*' fiber_state ;;
+		*) return 1 ;;
+	esac
+}
+
+collect() {
+	local sec mode src val first=1 json="" entry
+
+	mkdir -p "$OUT_DIR" 2>/dev/null || return 1
+	chmod 755 "$OUT_DIR" 2>/dev/null || true
+
+	for sec in $(uci -q show tr069 2>/dev/null | sed -n 's/^tr069\.\([A-Za-z0-9_]*\)=vendor_param$/\1/p'); do
+		mode="$(uci -q get "tr069.$sec.mode" 2>/dev/null || true)"
+		[ "$mode" = "live" ] || continue
+		src="$(uci -q get "tr069.$sec.source" 2>/dev/null || true)"
+		[ -n "$src" ] || continue
+		val="$(resolve_source "$src")" || continue
+		[ -n "$val" ] || continue
+		entry="\"$(json_escape "$sec")\":\"$(json_escape "$val")\""
+		if [ "$first" -eq 1 ]; then
+			json="$entry"
+			first=0
+		else
+			json="$json,$entry"
+		fi
+	done
+
+	printf '{%s}\n' "$json" > "$TMP" || return 1
+	chmod 0644 "$TMP" 2>/dev/null || true
+	mv -f "$TMP" "$OUT" 2>/dev/null || { rm -f "$TMP"; return 1; }
+	return 0
+}
+
+if [ "${1:-}" = "--loop" ]; then
+	interval="${2:-60}"
+	case "$interval" in ''|*[!0-9]*) interval=60 ;; esac
+	[ "$interval" -ge 5 ] 2>/dev/null || interval=5
+	while :; do
+		collect
+		sleep "$interval"
+	done
+fi
+
+collect

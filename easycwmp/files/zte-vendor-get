@@ -1,0 +1,34 @@
+#!/bin/sh
+# TR-098 vendor parameter value resolver (runs as easycwmp UID 3000).
+#
+# Invoked by /usr/share/easycwmp/functions/zte-vendor as the getcmd for each
+# vendor_param section:  zte-vendor-get <uci-section>
+#
+# mode=live  -> read the cached real runtime value written by root-side
+#               /usr/sbin/zte-vendor-collect to
+#               /var/run/zte-tr069/vendor-live.json (0644).
+#               On cache miss / empty entry, fall back to the section's
+#               manual 'value' option so Inform never reports a blank.
+# mode=manual-> report the section's 'value' option (legacy behavior).
+#
+# stdout carries ONLY the plain value: easycwmp evaluates getcmd with
+# backticks and embeds the output directly into an Inform JSON parameter.
+
+CACHE="/var/run/zte-tr069/vendor-live.json"
+sec="${1:-}"
+[ -n "$sec" ] || exit 0
+case "$sec" in
+	*[!A-Za-z0-9_]*) exit 0 ;;
+esac
+
+mode="$(uci -q get "tr069.$sec.mode" 2>/dev/null || true)"
+if [ "$mode" = "live" ] && [ -r "$CACHE" ]; then
+	val="$(sed -n 's/.*"'"$sec"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CACHE" | head -n 1)"
+	if [ -n "$val" ]; then
+		val="$(printf '%s' "$val" | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g' | tr -d '\r\n' | cut -c1-256)"
+		printf '%s' "$val"
+		exit 0
+	fi
+fi
+
+uci -q get "tr069.$sec.value" 2>/dev/null | tr -d '\r\n' | cut -c1-256
