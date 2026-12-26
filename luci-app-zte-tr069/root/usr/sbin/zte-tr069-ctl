@@ -237,7 +237,7 @@ probe() {
 	local periodic iptv_vlan dp v seen="" vlans="" lease_file
 	local ip gw dns dev opt43 opt43_text acs_opt43 suggest_vlan suggest_acs
 	local capture_file acs_downlink="" line auto_apply acs_suggest_port="" pline pport
-	local vendor_catalog="" vendor_cfg="" vsec vpath vtype vvalue vsend vrecv vmode vsrc vlive cache_file=""
+	local vendor_catalog="" vendor_cfg="" vsec vpath vtype vvalue vsend vrecv vmode vsrc vlive vips cache_file=""
 
 	pon_dev="$(resolve_wan_dev)"
 	factory_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
@@ -250,6 +250,7 @@ probe() {
 	case "$cur_port" in ''|*[!0-9]*) cur_port=58000 ;; esac
 	periodic="$(uci_get easycwmp.@acs[0].periodic_enable)"
 	auto_apply="$(uci_get tr069.main.auto_apply 0)"
+	cur_isp="$(uci_get tr069.main.isp_code)"
 	iptv_vlan="$(uci_get zte_iptv.main.vlan_id)"
 
 	if [ -x /usr/sbin/zte-ponctl ]; then
@@ -335,6 +336,7 @@ EOF
 	printf '  "current_cwmp_port": "%s",\n' "$(json_escape "$cur_port")"
 	printf '  "acs_suggest_port": "%s",\n' "$(json_escape "$acs_suggest_port")"
 	printf '  "auto_apply": "%s",\n' "$(json_escape "$auto_apply")"
+	printf '  "current_isp": "%s",\n' "$(json_escape "$cur_isp")"
 	printf '  "periodic_enable": "%s",\n' "$(json_escape "$periodic")"
 	printf '  "lease": {"ip": "%s", "gateway": "%s", "dns": "%s", "device": "%s", "opt43": "%s", "opt43_text": "%s", "acs_url": "%s"},\n' \
 		"$(json_escape "$ip")" "$(json_escape "$gw")" "$(json_escape "$dns")" \
@@ -358,11 +360,12 @@ EOF
 		vrecv="$(uci -q get "tr069.$vsec.recv" 2>/dev/null)"
 		vmode="$(uci -q get "tr069.$vsec.mode" 2>/dev/null || printf 'manual')"
 		vsrc="$(uci -q get "tr069.$vsec.source" 2>/dev/null)"
+		vips="$(uci -q get "tr069.$vsec.isp" 2>/dev/null || printf 'all')"
 		vlive=""
 		if [ -f "$cache_file" ]; then
 			vlive="$(sed -n 's/.*"'"$vsec"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$cache_file" | head -n 1)"
 		fi
-		vendor_cfg="${vendor_cfg:+${vendor_cfg},}{\"section\":\"$(json_escape "$vsec")\",\"path\":\"$(json_escape "$vpath")\",\"type\":\"$(json_escape "$vtype")\",\"value\":\"$(json_escape "$vvalue")\",\"send\":\"$(json_escape "$vsend")\",\"recv\":\"$(json_escape "$vrecv")\",\"mode\":\"$(json_escape "$vmode")\",\"source\":\"$(json_escape "$vsrc")\",\"live_value\":\"$(json_escape "$vlive")\"}"
+		vendor_cfg="${vendor_cfg:+${vendor_cfg},}{\"section\":\"$(json_escape "$vsec")\",\"path\":\"$(json_escape "$vpath")\",\"type\":\"$(json_escape "$vtype")\",\"value\":\"$(json_escape "$vvalue")\",\"send\":\"$(json_escape "$vsend")\",\"recv\":\"$(json_escape "$vrecv")\",\"mode\":\"$(json_escape "$vmode")\",\"source\":\"$(json_escape "$vsrc")\",\"isp\":\"$(json_escape "$vips")\",\"live_value\":\"$(json_escape "$vlive")\"}"
 	done
 	printf '  "vendor_params": [%s],\n' "$vendor_cfg"
 	# Credential-free ISP/province presets extracted from ZTE stock default XMLs

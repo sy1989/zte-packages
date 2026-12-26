@@ -1,5 +1,5 @@
 {
-  "note": "From ZTE G7615 stock db_default_*_cfg.xml. ACS/CR credentials are factory defaults; operator may change them after registration. Connection Request port 58000 for all entries.",
+  "note": "From ZTE G7615 stock db_default_*_cfg.xml. ACS/CR credentials are factory defaults; operator may change them after registration. Connection Request port 58000 for all entries. 'isp_code' (telecom/mobile/unicom) drives the operator-specific private-parameter template when a preset is applied.",
   "cr_port": "58000",
   "presets": [
     {
@@ -12,7 +12,8 @@
       "acs_username": "hgw",
       "acs_password": "hgw",
       "cr_username": "itms",
-      "cr_password": "itms"
+      "cr_password": "itms",
+      "isp_code": "telecom"
     },
     {
       "id": "anhui",
@@ -24,7 +25,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "beijing",
@@ -36,7 +38,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "chongqing",
@@ -48,7 +51,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "fujian",
@@ -60,7 +64,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "gansu",
@@ -72,7 +77,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "rms",
-      "cr_password": "rms"
+      "cr_password": "rms",
+      "isp_code": "mobile"
     },
     {
       "id": "guangdong",
@@ -84,7 +90,8 @@
       "acs_username": "hgu",
       "acs_password": "hgu",
       "cr_username": "itms",
-      "cr_password": "itms"
+      "cr_password": "itms",
+      "isp_code": "mobile"
     },
     {
       "id": "guangxi",
@@ -96,7 +103,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "guizhou",
@@ -108,7 +116,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "hainan",
@@ -120,7 +129,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "hebei",
@@ -132,7 +142,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "heilongjiang",
@@ -144,7 +155,8 @@
       "acs_username": "HGU",
       "acs_password": "HGU",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "henan",
@@ -156,7 +168,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "hubei",
@@ -168,7 +181,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "hunan",
@@ -180,7 +194,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "jiangsu",
@@ -192,7 +207,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "jiangxi",
@@ -204,7 +220,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "jilin",
@@ -216,7 +233,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "liaoning",
@@ -228,7 +246,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "neimeng",
@@ -240,7 +259,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "ningxia",
@@ -252,7 +272,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "qinghai",
@@ -264,7 +285,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "shandong",
@@ -276,7 +298,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "shanghai",
@@ -288,7 +311,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "cms",
-      "cr_password": "cms"
+      "cr_password": "cms",
+      "isp_code": "mobile"
     },
     {
       "id": "shanxi2",
@@ -300,7 +324,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "shanxi",
@@ -312,7 +337,8 @@
       "acs_username": "cmcchgw",
       "acs_password": "cmcchgw",
       "cr_username": "rms",
-      "cr_password": "rms"
+      "cr_password": "rms",
+      "isp_code": "mobile"
     },
     {
       "id": "sichuan",
@@ -324,7 +350,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "tianjin",
@@ -336,7 +363,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "rms",
-      "cr_password": "rms"
+      "cr_password": "rms",
+      "isp_code": "mobile"
     },
     {
       "id": "xinjiang",
@@ -348,7 +376,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "xizang",
@@ -360,7 +389,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "rms",
-      "cr_password": "rms"
+      "cr_password": "rms",
+      "isp_code": "mobile"
     },
     {
       "id": "yunnan",
@@ -372,7 +402,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     },
     {
       "id": "zhejiang",
@@ -384,7 +415,8 @@
       "acs_username": "cpe",
       "acs_password": "cpe",
       "cr_username": "RMS",
-      "cr_password": "RMS"
+      "cr_password": "RMS",
+      "isp_code": "mobile"
     }
   ]
 }

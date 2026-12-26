@@ -33,6 +33,12 @@ config tr069 'main'
 	#     ManagementServer.* SetParameterValues (URL/credentials/periodic/CR
 	#     user/pass). All other parameters and config packages stay untouched.
 	option auto_apply '0'
+	# Active operator for vendor-private parameter templates and filtering.
+	# '' = custom / no operator restriction; telecom | mobile | unicom.
+	# Set automatically when applying an ISP/province preset; a vendor_param
+	# row whose 'isp' is neither 'all' nor this value is never registered or
+	# accepted from the ACS, even if its send/recv flags are set.
+	option isp_code ''
 # Operator-private parameter rows. Managed from the LuCI "私有参数" panel.
 #   option path   : full TR-098 path (must be under InternetGatewayDevice.)
 #   option type   : xsd:string / xsd:unsignedInt / xsd:boolean / ...
@@ -44,6 +50,7 @@ config tr069 'main'
 #                   falling back to 'value' if no live data is available.
 #                   Live rows reject ACS writes (recv must be 0).
 #   option source : whitelisted source key from vendor-params.json (live only)
+#   option isp    : all | telecom | mobile | unicom (operator applicability)
 # Uncomment/edit as needed, or use the LuCI panel which writes these sections.
 # config vendor_param 'zte_userinfo_username'
 #	option path 'InternetGatewayDevice.X_CT-COM_UserInfo.UserName'

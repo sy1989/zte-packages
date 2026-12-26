@@ -14,7 +14,8 @@
  *     ManagementServer entries below;
  *   - vendor mode (--vendor <param> <value>): accepts only a TR-098 path that
  *     already exists as a 'vendor_param' section in /etc/config/tr069 with
- *     recv=1 and mode!='live'; the value is written to that section's fixed
+ *     recv=1, mode!='live', and an 'isp' scope compatible with
+ *     tr069.main.isp_code; the value is written to that section's fixed
  *     'value' option. Live rows are read-only because their reported value
  *     comes from the root-side runtime cache. No free-form UCI path, no
  *     section creation, no shell, no exec.
@@ -158,6 +159,7 @@ static int vendor_write(const char *param, const char *value)
 	struct uci_package *pkg = NULL;
 	struct uci_element *e;
 	char section[64] = "";
+	const char *isp_code = NULL;
 	int rc = -1;
 
 	if (!param || !*param || strlen(param) > MAX_VENDOR_PATH)
@@ -171,18 +173,29 @@ static int vendor_write(const char *param, const char *value)
 
 	uci_foreach_element(&pkg->sections, e) {
 		struct uci_section *s = uci_to_section(e);
-		const char *path, *recv, *mode;
+		if (strcmp(s->type, "tr069") == 0 && strcmp(s->e.name, "main") == 0)
+			isp_code = uci_lookup_option_string(ctx, s, "isp_code");
+	}
+
+	uci_foreach_element(&pkg->sections, e) {
+		struct uci_section *s = uci_to_section(e);
+		const char *path, *recv, *mode, *isp;
 
 		if (strcmp(s->type, "vendor_param") != 0)
 			continue;
 		path = uci_lookup_option_string(ctx, s, "path");
 		recv = uci_lookup_option_string(ctx, s, "recv");
 		mode = uci_lookup_option_string(ctx, s, "mode");
+		isp = uci_lookup_option_string(ctx, s, "isp");
 		if (!path || strcmp(path, param) != 0)
 			continue;
 		if (!recv || strcmp(recv, "1") != 0)
 			continue;
 		if (mode && !strcmp(mode, "live"))
+			continue;
+		/* Operator isolation: never accept a row for another operator. */
+		if (isp_code && *isp_code && isp &&
+		    strcmp(isp, "all") != 0 && strcmp(isp, isp_code) != 0)
 			continue;
 		snprintf(section, sizeof(section), "%s", s->e.name);
 		break;

@@ -215,7 +215,9 @@ return view.extend({
 						e.acs_username || '-', e.acs_password || '-',
 						e.cr_username || '-', e.cr_password || '-')),
 				E('p', { 'class': 'spacer' },
-					_('以上为原厂默认凭据，运营商注册后可能改写；套用时一并写入 EasyCwmp。Connection Request 端口默认 58000。应用会重载网络，可能导致短暂断连。')),
+					_('以上为原厂默认凭据，运营商注册后可能改写；套用时一并写入 EasyCwmp。Connection Request 端口默认 58000。' +
+					  '同时会把私有参数切换为「%s」推荐模板（仅启用该运营商适用、有实时数据源的非敏感字段，并覆盖当前私有参数勾选）。' +
+					  '应用会重载网络，可能导致短暂断连。').format(e.isp || _('当前运营商'))),
 				E('div', { 'class': 'right' }, [
 					btn(_('取消'), false, function() { ui.hideModal(); }),
 					btn(_('套用并应用'), true, function() {
@@ -223,6 +225,8 @@ return view.extend({
 						map.save().then(function() {
 							uci.set('tr069', 'main', 'vlan_id', String(e.vlan_id));
 							uci.set('tr069', 'main', 'enabled', '1');
+							uci.set('tr069', 'main', 'isp_code', e.isp_code || '');
+							self.setVendorTemplateUci(p, e.isp_code || '');
 							// Empty acs_domain for IP-literal ACS: the hook must not nslookup an IP
 							uci.set('tr069', 'main', 'acs_domain', e.acs_domain || '');
 							if (e.acs_url)
@@ -281,9 +285,54 @@ return view.extend({
 		]);
 	},
 
+	// Apply an operator's private-parameter template into the UCI diff.
+	// Only live-sourced, non-secret rows recommended for that operator are
+	// enabled for sending; rows belonging to other operators are disabled
+	// (send=0, recv=0) while keeping their manually entered values.
+	// Caller is responsible for uci.save().
+	setVendorTemplateUci: function(p, ispCode) {
+		var catalog = (p.vendor_catalog && Array.isArray(p.vendor_catalog.params)) ? p.vendor_catalog.params : [];
+		var current = {};
+		var keep = {};
+		(p.vendor_params || []).forEach(function(e) { current[e.path] = e; });
+
+		catalog.forEach(function(param) {
+			var isp = param.isp || 'all';
+			var match = !ispCode || isp === 'all' || isp === ispCode;
+			var rec = match && param.recommended === 1 && param.live === 1 &&
+				!!param.source && param.source !== 'acs.password';
+			var cur = current[param.path] || {};
+			var sec = 'vendor_' + param.id;
+			var mode = rec ? 'live' : ((cur.mode === 'live' && param.live === 1) ? 'live' : 'manual');
+			if (!rec && !match) {
+				// Never register a foreign-operator row: drop its section.
+				return;
+			}
+			if (rec || cur.send === '1' || cur.recv === '1' || cur.value || mode === 'live') {
+				uci.set('tr069', sec, 'vendor_param');
+				uci.set('tr069', sec, 'path', param.path);
+				uci.set('tr069', sec, 'type', param.type || 'xsd:string');
+				uci.set('tr069', sec, 'isp', isp);
+				uci.set('tr069', sec, 'value', cur.value || '');
+				uci.set('tr069', sec, 'send', rec ? '1' : '0');
+				uci.set('tr069', sec, 'recv', '0');
+				uci.set('tr069', sec, 'mode', mode);
+				uci.set('tr069', sec, 'source', mode === 'live' ? (param.source || '') : '');
+				keep[sec] = true;
+			}
+		});
+		(p.vendor_params || []).forEach(function(e) {
+			if (!keep[e.section])
+				uci.delete('tr069', e.section);
+		});
+	},
+
 	buildVendorCard: function(p, container, map) {
+		var self = this;
 		var catalog = (p.vendor_catalog && Array.isArray(p.vendor_catalog.params)) ? p.vendor_catalog.params : [];
 		var vendors = (p.vendor_catalog && p.vendor_catalog.vendors) ? p.vendor_catalog.vendors : {};
+		var ispProfiles = (p.vendor_catalog && p.vendor_catalog.isp_profiles) ? p.vendor_catalog.isp_profiles : {};
+		var ispLabel = function(code) { return ispProfiles[code || 'all'] || code || _('全部运营商'); };
 		var current = {};
 		(p.vendor_params || []).forEach(function(e) { current[e.path] = e; });
 
@@ -336,7 +385,7 @@ return view.extend({
 			modeSel.addEventListener('change', function() { applyMode(param.id); });
 			applyMode(param.id);
 
-			var tr = E('tr', { 'data-vendor': param.vendor }, [
+			var tr = E('tr', { 'data-vendor': param.vendor, 'data-isp': param.isp || 'all' }, [
 				E('td', { 'style': 'padding:3px 8px;text-align:center;white-space:nowrap;' }, [
 					send, E('label', {}, _('发送'))
 				]),
@@ -344,6 +393,7 @@ return view.extend({
 					recv, E('label', {}, _('接收'))
 				]),
 				E('td', { 'style': 'padding:3px 8px;white-space:nowrap;' }, modeSel),
+				E('td', { 'style': 'padding:3px 8px;white-space:nowrap;color:var(--text-color-secondary);' }, ispLabel(param.isp)),
 				E('td', { 'style': 'padding:3px 8px;word-break:break-all;' }, param.path),
 				E('td', { 'style': 'padding:3px 8px;white-space:nowrap;color:var(--text-color-secondary);' }, param.type || 'xsd:string'),
 				E('td', { 'style': 'padding:3px 8px;' }, val),
@@ -355,7 +405,7 @@ return view.extend({
 		});
 
 		if (!rows.length)
-			rows.push(E('tr', {}, [ E('td', { 'colspan': '8', 'style': 'padding:6px 0;color:var(--text-color-secondary);' },
+			rows.push(E('tr', {}, [ E('td', { 'colspan': '9', 'style': 'padding:6px 0;color:var(--text-color-secondary);' },
 				_('未找到私有参数目录（/usr/share/zte-tr069/vendor-params.json 缺失）')) ]));
 
 		var vendorFilter = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:200px;margin:0 6px 6px 0;' }, [
@@ -363,20 +413,66 @@ return view.extend({
 			E('option', { 'value': 'zte' }, vendors.zte || _('中兴')),
 			E('option', { 'value': 'fiberhome' }, vendors.fiberhome || _('烽火'))
 		]);
-		vendorFilter.addEventListener('change', function() {
-			Object.keys(rowMap).forEach(function(id) {
-				rowMap[id].style.display = (!vendorFilter.value || rowMap[id].getAttribute('data-vendor') === vendorFilter.value) ? '' : 'none';
-			});
+		var ispOptions = [ E('option', { 'value': '' }, _('全部运营商')) ];
+		if (p.current_isp)
+			ispOptions.push(E('option', { 'value': p.current_isp },
+				_('当前运营商：%s').format(ispLabel(p.current_isp))));
+		[ 'telecom', 'mobile', 'unicom' ].forEach(function(code) {
+			ispOptions.push(E('option', { 'value': code }, ispLabel(code)));
 		});
+		var ispFilter = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:200px;margin:0 6px 6px 0;' }, ispOptions);
+
+		function applyFilters() {
+			Object.keys(rowMap).forEach(function(id) {
+				var tr = rowMap[id];
+				var okVendor = !vendorFilter.value || tr.getAttribute('data-vendor') === vendorFilter.value;
+				var rowIsp = tr.getAttribute('data-isp') || 'all';
+				var okIsp = !ispFilter.value || rowIsp === 'all' || rowIsp === ispFilter.value;
+				tr.style.display = (okVendor && okIsp) ? '' : 'none';
+			});
+		}
+		vendorFilter.addEventListener('change', applyFilters);
+		ispFilter.addEventListener('change', applyFilters);
+		applyFilters();
 
 		function setAll(which, state) {
 			catalog.forEach(function(param) {
+				var rowIsp = param.isp || 'all';
 				if (vendorFilter.value && param.vendor !== vendorFilter.value)
+					return;
+				if (ispFilter.value && rowIsp !== 'all' && rowIsp !== ispFilter.value)
 					return;
 				if (which === 'recv' && modeBox[param.id].value === 'live')
 					return;
 				(which === 'send' ? sendBox : recvBox)[param.id].checked = state;
 			});
+		}
+
+		function applyOperatorTemplate() {
+			var code = ispFilter.value || p.current_isp;
+			if (!code) {
+				ui.addNotification(null, E('p', {}, _('请先选择运营商，或套用运营商 / 省份预设')), 'warning');
+				return;
+			}
+			ui.showModal(_('套用运营商私有参数模板'), [
+				E('p', {}, _('将私有参数切换为「%s」推荐模板：仅启用该运营商适用、有实时数据源的非敏感字段，关闭其他运营商字段，并覆盖当前勾选。').format(ispLabel(code))),
+				E('div', { 'class': 'right' }, [
+					btn(_('取消'), false, function() { ui.hideModal(); }),
+					btn(_('套用模板'), true, function() {
+						ui.hideModal();
+						uci.set('tr069', 'main', 'isp_code', code);
+						self.setVendorTemplateUci(p, code);
+						uci.save().then(function() {
+							return fs.exec('/usr/sbin/zte-tr069-ctl', [ 'refresh-live' ]).catch(function() {});
+						}).then(function() {
+							ui.addNotification(null, E('p', {}, _('已套用 %s 私有参数模板，将在下一次 Inform 生效。').format(ispLabel(code))), 'info');
+							window.setTimeout(function() { location.reload(); }, 1200);
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', {}, _('套用失败：%s').format(err)), 'danger');
+						});
+					})
+				])
+			]);
 		}
 
 		function saveVendor(restart) {
@@ -396,6 +492,7 @@ return view.extend({
 					uci.set('tr069', sec, 'recv', r);
 					uci.set('tr069', sec, 'mode', mode);
 					uci.set('tr069', sec, 'source', (mode === 'live' && param.source) ? param.source : '');
+					uci.set('tr069', sec, 'isp', param.isp || 'all');
 					sectionIds[sec] = true;
 				}
 			});
@@ -443,9 +540,15 @@ return view.extend({
 					  'SetParameterValues 会被写入“手动/回退值”栏（默认全部关闭）。' +
 					  '逐行可选“手动”（上报手填值）或“实时”（由 root 采集器读取系统真实运行数据并缓存，' +
 					  'easycwmpd 只读缓存；无实时源或数据暂不可用时会回退到手填值）。' +
-					  '实时行禁止 ACS 写入。')),
+					  '实时行禁止 ACS 写入。每条参数标注适用运营商（%s）；当前运营商由 tr069.main.isp_code 决定，' +
+					  '套用运营商 / 省份预设时会自动切换为对应的推荐模板，非本运营商字段不会注册到数据模型。' +
+					  '当前运营商：%s。').format(
+							Object.keys(ispProfiles).map(ispLabel).join(' / '),
+							p.current_isp ? ispLabel(p.current_isp) : _('未设置（自定义）'))),
 				E('div', { 'style': 'margin-bottom:8px;' }, [
 					vendorFilter,
+					ispFilter,
+					btn(_('套用所选运营商模板'), true, applyOperatorTemplate),
 					btn(_('全选发送'), false, function() { setAll('send', true); }),
 					btn(_('取消发送'), false, function() { setAll('send', false); }),
 					btn(_('全选接收'), false, function() { setAll('recv', true); }),
@@ -458,6 +561,7 @@ return view.extend({
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('发送')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('接收')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('来源')),
+							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('适用运营商')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('参数路径')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('类型')),
 							E('th', { 'style': 'padding:4px 8px;text-align:left;' }, _('手动 / 回退值')),

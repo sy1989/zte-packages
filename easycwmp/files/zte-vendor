@@ -6,18 +6,22 @@
 # ("send"), and - when explicitly allowed - write them back with
 # SetParameterValues ("recv").
 #
-# All state lives in /etc/config/tr069 anonymous-or-named sections of type
-# 'vendor_param':
+# All state lives in /etc/config/tr069 sections of type 'vendor_param':
 #   option path  'InternetGatewayDevice.X_CT-COM_UserInfo.UserName'
 #   option type  'xsd:string'
 #   option value '...'        # manual value / fallback reported to the ACS
 #   option send  '0|1'        # 1 = include in Inform (forcedinform)
 #   option recv  '0|1'        # 1 = writable; ACS writes go through the
-#                             # restricted setuid helper which re-checks recv
-#                             # and rejects mode=live rows.
+#                             # restricted setuid helper which re-checks recv,
+#                             # mode and isp, and rejects mode=live rows.
 #   option mode  'manual|live'# live = report cached real runtime value for
 #                             # 'source' (zte-vendor-collect -> vendor-live.json)
 #   option source '...'       # whitelisted source key (live only)
+#   option isp   'all|telecom|mobile|unicom'  # operator applicability
+#
+# tr069.main.isp_code selects the active operator: a row whose 'isp' is neither
+# 'all' nor the active code is not registered at all (neither reported nor
+# writable), even if its send/recv flags are set. Empty isp_code = no filter.
 #
 # This file is sourced by easycwmp.sh from /usr/share/easycwmp/functions/.
 
@@ -54,18 +58,25 @@ zte_vendor_set() {
 }
 
 zte_vendor_register_one() {
-	local cfg="$1" path type send recv perm setcmd forced
+	local cfg="$1" isp_code="$2" path type send recv isp perm setcmd forced
 	# Section name is interpolated into getcmd/setcmd; allow only UCI-safe names.
 	case "$cfg" in
 		*[!A-Za-z0-9_]*) return 0 ;;
 		'') return 0 ;;
 	esac
-	path="$(config_get "$cfg" path)"
-	type="$(config_get "$cfg" type "xsd:string")"
-	send="$(config_get "$cfg" send 0)"
-	recv="$(config_get "$cfg" recv 0)"
+	path="$($UCI_GET "tr069.$cfg.path" 2>/dev/null)"
+	type="$($UCI_GET "tr069.$cfg.type" 2>/dev/null)"
+	send="$($UCI_GET "tr069.$cfg.send" 2>/dev/null)"
+	recv="$($UCI_GET "tr069.$cfg.recv" 2>/dev/null)"
+	isp="$($UCI_GET "tr069.$cfg.isp" 2>/dev/null)"
 	[ -n "$path" ] || return 0
 	case "$path" in "$DMROOT."*) ;; *) return 0 ;; esac
+	# Operator isolation: missing 'isp' is treated as 'all' (legacy rows).
+	if [ -n "$isp_code" ] && [ -n "$isp" ] && \
+	   [ "$isp" != "all" ] && [ "$isp" != "$isp_code" ]; then
+		return 0
+	fi
+	[ -n "$type" ] || type="xsd:string"
 
 	perm="0"
 	setcmd=""
@@ -81,7 +92,7 @@ zte_vendor_register_one() {
 }
 
 entry_execute_method_root_vendor() {
-	local arg="$1" p
+	local arg="$1" p cfg isp_code
 	case "$arg" in
 		""|"$DMROOT."|"$DMROOT."*) ;;
 		*) return $E_INVALID_PARAMETER_NAME ;;
@@ -90,8 +101,10 @@ entry_execute_method_root_vendor() {
 	for p in $VENDOR_PREFIXES; do
 		common_execute_method_obj "$p" "0"
 	done
-	# Leaf parameters from UCI configuration.
-	config_load tr069 2>/dev/null || return 0
-	config_foreach zte_vendor_register_one vendor_param
+	# Leaf parameters from UCI configuration, filtered by active operator.
+	isp_code="$($UCI_GET tr069.main.isp_code 2>/dev/null)"
+	for cfg in $($UCI_SHOW tr069 2>/dev/null | sed -n 's/^tr069\.\([A-Za-z0-9_]*\)=vendor_param$/\1/p'); do
+		zte_vendor_register_one "$cfg" "$isp_code"
+	done
 	return 0
 }
