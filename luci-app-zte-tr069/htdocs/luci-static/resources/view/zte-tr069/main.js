@@ -408,11 +408,14 @@ return view.extend({
 			rows.push(E('tr', {}, [ E('td', { 'colspan': '9', 'style': 'padding:6px 0;color:var(--text-color-secondary);' },
 				_('未找到私有参数目录（/usr/share/zte-tr069/vendor-params.json 缺失）')) ]));
 
-		var vendorFilter = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:200px;margin:0 6px 6px 0;' }, [
-			E('option', { 'value': '' }, _('全部厂商')),
-			E('option', { 'value': 'zte' }, vendors.zte || _('中兴')),
-			E('option', { 'value': 'fiberhome' }, vendors.fiberhome || _('烽火'))
-		]);
+		var vendorKeys = Object.keys(vendors);
+		var vendorOptions = [];
+		if (vendorKeys.length > 1)
+			vendorOptions.push(E('option', { 'value': '' }, _('全部厂商')));
+		vendorKeys.forEach(function(code) {
+			vendorOptions.push(E('option', { 'value': code }, vendors[code] || code));
+		});
+		var vendorFilter = E('select', { 'class': 'cbi-input-select', 'style': 'max-width:200px;margin:0 6px 6px 0;' }, vendorOptions);
 		var ispOptions = [ E('option', { 'value': '' }, _('全部运营商')) ];
 		if (p.current_isp)
 			ispOptions.push(E('option', { 'value': p.current_isp },
@@ -531,11 +534,15 @@ return view.extend({
 			});
 		}
 
+		var vendorNames = vendorKeys.map(function(code) { return vendors[code] || code; });
 		return E('fieldset', { 'class': 'cbi-section' }, [
-			E('legend', {}, _('厂商私有参数（发送 / 接收 / 取值来源）')),
+			E('legend', {}, vendorNames.length
+				? _('私有参数（%s，发送 / 接收 / 取值来源）').format(vendorNames.join(' / '))
+				: _('厂商私有参数（发送 / 接收 / 取值来源）')),
 			E('div', { 'style': 'padding:4px 10px;' }, [
 				E('div', { 'style': 'color:var(--text-color-secondary);margin-bottom:8px;line-height:1.5;' },
-					_('目录来自中兴 HX5/G7615 与烽火 HG5382A 原厂固件的 X_CT-COM_* / X_FH_* 参数。' +
+					_('目录依据烽火 HG5582A 江苏电信（CH_CT / Jiangsu）原厂预配置 FH_HGU_CH_CT_Jiangsu 与 /fhconf/tr.conf 重建，全部为 X_CT-COM_* 参数；' +
+					  '如需扩展其他厂商或运营商，在 /usr/share/zte-tr069/vendor-params.json 的 vendors 与 params 中追加即可。' +
 					  '勾选“发送”后该参数会随 Inform 上报、ACS 也能读取；勾选“接收”后 ACS 下发的 ' +
 					  'SetParameterValues 会被写入“手动/回退值”栏（默认全部关闭）。' +
 					  '逐行可选“手动”（上报手填值）或“实时”（由 root 采集器读取系统真实运行数据并缓存，' +

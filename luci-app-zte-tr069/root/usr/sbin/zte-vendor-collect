@@ -5,7 +5,9 @@
 #
 # Walks /etc/config/tr069 'vendor_param' sections that have mode=live and a
 # known 'source' key, resolves each key from real runtime state (UCI config,
-# DHCP lease, ip/ifstatus, sysfs, zte-ponctl) and writes a small JSON cache:
+# DHCP lease, ip/ifstatus, sysfs, ethtool, ubus, zte-ponctl and optional
+# /var/run/zte-tr069/*.json caches written by the platform integration) and
+# writes a small JSON cache:
 #
 #   /var/run/zte-tr069/vendor-live.json   {"vendor_<id>":"<value>", ...}
 #
@@ -13,6 +15,17 @@
 # /usr/sbin/zte-vendor-get without any privilege escalation. This script is
 # deliberately non-generic: source keys come from a fixed case whitelist, no
 # command text ever comes from UCI or the network.
+#
+# Runtime cache files (all optional; missing files simply yield no live value,
+# and easycwmp falls back to the section's manual 'value'):
+#   /var/run/zte-tr069/pon.json       rx_power, tx_power, status, temperature,
+#                                     voltage, bias_current
+#   /var/run/zte-tr069/voice.json     line1_enable, line1_status, line1_reason,
+#                                     line2_enable, line2_status, line2_reason
+#   /var/run/zte-tr069/userinfo.json  userid, status, result, servicename,
+#                                     servicenum, times
+#   /var/run/zte-tr069/iptv.json      stbmac
+#   /var/run/zte-tr069/wlan.json      ap0, ap1, ap2, ap3, ap4, ap9
 #
 # Usage: zte-vendor-collect [--loop <seconds>]
 
@@ -39,7 +52,47 @@ uci_get() {
 	printf '%s' "$v" | sanitize
 }
 
-# --- PON sysfs / zte-ponctl probing (best effort; empty when unavailable) ---
+uci_first() {
+	local p
+	for p in "$@"; do
+		uci_get "$p" && return 0
+	done
+	return 1
+}
+
+# Extract a flat JSON key from text on stdin. Key comes from the fixed
+# whitelist below, never from UCI or the network.
+json_text_field() {
+	local k="$1" v
+	v="$(sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1 | sanitize)"
+	if [ -n "$v" ]; then
+		printf '%s' "$v"
+		return 0
+	fi
+	v="$(sed -n "s/.*\"$k\"[[:space:]]*:[[:space:]]*\([0-9][0-9.]*\).*/\1/p" | head -n 1 | sanitize)"
+	[ -n "$v" ] && { printf '%s' "$v"; return 0; }
+	return 1
+}
+
+json_file_field() {
+	local f="$1" k="$2" v
+	[ -f "$f" ] || return 1
+	if command -v jsonfilter >/dev/null 2>&1; then
+		v="$(jsonfilter -i "$f" -e "@.$k" 2>/dev/null | sanitize)" || v=""
+		[ -n "$v" ] && { printf '%s' "$v"; return 0; }
+	fi
+	sed -n 'p' "$f" | json_text_field "$k"
+}
+
+ubus_field() {
+	local obj="$1" meth="$2" k="$3" txt
+	command -v ubus >/dev/null 2>&1 || return 1
+	txt="$(ubus -S call "$obj" "$meth" '{}' 2>/dev/null)" || return 1
+	[ -n "$txt" ] || return 1
+	printf '%s' "$txt" | json_text_field "$k"
+}
+
+# --- PON sysfs / zte-ponctl / cache / stock cfg_cmd probing (best effort) ---
 PON_DEV="$(uci -q get network.wan.device 2>/dev/null || true)"
 PON_DEV="${PON_DEV%%.*}"
 [ -n "$PON_DEV" ] || PON_DEV="pon"
@@ -73,9 +126,38 @@ pon_ctl_field() {
 	return 1
 }
 
+# Fixed TR-098 paths for stock FiberHome cfg_cmd runtime queries.
+pon_cfg_cmd_path() {
+	case "$1" in
+		rx_power)    printf 'InternetGatewayDevice.WANDevice.1.X_CT-COM_GponInterfaceConfig.RXPower' ;;
+		tx_power)    printf 'InternetGatewayDevice.WANDevice.1.X_CT-COM_GponInterfaceConfig.TXPower' ;;
+		status)      printf 'InternetGatewayDevice.WANDevice.1.X_CT-COM_GponInterfaceConfig.Status' ;;
+		temperature) printf 'InternetGatewayDevice.WANDevice.1.X_CT-COM_GponInterfaceConfig.TransceiverTemperature' ;;
+		voltage)     printf 'InternetGatewayDevice.WANDevice.1.X_CT-COM_GponInterfaceConfig.SupplyVottage' ;;
+		bias_current) printf 'InternetGatewayDevice.WANDevice.1.X_CT-COM_GponInterfaceConfig.BiasCurrent' ;;
+		*) return 1 ;;
+	esac
+}
+
+pon_cfg_cmd_field() {
+	local key="$1" path txt val
+	command -v cfg_cmd >/dev/null 2>&1 || return 1
+	path="$(pon_cfg_cmd_path "$key")" || return 1
+	txt="$(cfg_cmd get "$path" 2>/dev/null || true)"
+	[ -n "$txt" ] || return 1
+	val="$(printf '%s' "$txt" | sed -n 's/^[^=]*=//p' | head -n 1 | sanitize)"
+	[ -n "$val" ] || val="$(printf '%s' "$txt" | head -n 1 | sanitize)"
+	[ -n "$val" ] && { printf '%s' "$val"; return 0; }
+	return 1
+}
+
 pon_field() {
 	local pat="$1" key="$2" val
-	val="$(pon_sysfs_field "$pat")" || val="$(pon_ctl_field "$key")" || true
+	val="$(json_file_field /var/run/zte-tr069/pon.json "$key")" || \
+	val="$(pon_sysfs_field "$pat")" || \
+	val="$(pon_ctl_field "$key")" || \
+	val="$(pon_cfg_cmd_field "$key")" || \
+	val="$(ubus_field tr069 pon "$key")" || true
 	printf '%s' "$val"
 }
 
@@ -119,6 +201,124 @@ cr_path() {
 	printf '/'
 }
 
+# --- LAN port runtime values ---
+lan_ifname() {
+	local n="$1" ifn=""
+	ifn="$(uci_get "network.lan$n.device")" || \
+	ifn="$(uci_get "network.lan$n.ifname")" || true
+	if [ -z "$ifn" ] && [ "$n" = "1" ]; then
+		ifn="$(uci_get network.lan.device)" || \
+		ifn="$(uci_get network.lan.ifname)" || true
+	fi
+	if [ -z "$ifn" ] && [ -d "/sys/class/net/lan$n" ]; then ifn="lan$n"; fi
+	if [ -z "$ifn" ] && [ -d "/sys/class/net/eth$n" ]; then ifn="eth$n"; fi
+	if [ -z "$ifn" ] && [ "$n" = "1" ] && [ -d /sys/class/net/br-lan ]; then ifn="br-lan"; fi
+	[ -n "$ifn" ] || return 1
+	printf '%s' "$ifn"
+}
+
+lan_speed_mbps() {
+	local ifn="$1" s=""
+	[ -n "$ifn" ] && [ -d "/sys/class/net/$ifn" ] || return 1
+	if command -v ethtool >/dev/null 2>&1; then
+		s="$(ethtool "$ifn" 2>/dev/null | sed -n 's/^[[:space:]]*Speed:[[:space:]]*\([0-9][0-9]*\)Mb\/s.*/\1/p' | head -n 1)"
+	fi
+	if [ -z "$s" ] && [ -r "/sys/class/net/$ifn/speed" ]; then
+		s="$(head -n 1 "/sys/class/net/$ifn/speed" 2>/dev/null | sanitize)"
+	fi
+	case "$s" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$s" -gt 0 ] || return 1
+	printf '%s' "$s"
+}
+
+lan_field() {
+	local n="$1" f="$2" ifn s st
+	ifn="$(lan_ifname "$n")" || return 1
+	case "$f" in
+		status)
+			st="$(head -n 1 "/sys/class/net/$ifn/operstate" 2>/dev/null | tr -d ' \015\012' | sanitize)"
+			case "$st" in
+				up|unknown) printf 'Up' ;;
+				*) printf 'Down' ;;
+			esac
+			;;
+		maxbitrate)
+			s="$(lan_speed_mbps "$ifn")" || return 1
+			printf '%s' "$((s * 1000000))"
+			;;
+		nominal)
+			s="$(lan_speed_mbps "$ifn")" || return 1
+			printf '%sMbps' "$s"
+			;;
+		*) return 1 ;;
+	esac
+}
+
+# --- WLAN / device identity / voice / userinfo helpers ---
+wlan_ap_enable() {
+	local idx="$1" d=""
+	json_file_field /var/run/zte-tr069/wlan.json "ap$idx" && return 0
+	if [ -n "$(uci -q get "wireless.wlan$idx.disabled" 2>/dev/null)" ]; then
+		d="$(uci -q get "wireless.wlan$idx.disabled" 2>/dev/null)"
+	elif [ -n "$(uci -q get "wireless.@wifi-iface[$idx].disabled" 2>/dev/null)" ]; then
+		d="$(uci -q get "wireless.@wifi-iface[$idx].disabled" 2>/dev/null)"
+	else
+		return 1
+	fi
+	[ "$d" = "1" ] && printf '0' || printf '1'
+}
+
+dev_mac() {
+	local ifn
+	uci_first tr069.main.macaddr network.wan.macaddr network.tr069_wan.macaddr && return 0
+	ifn="$(uci_get network.wan.device)" || ifn="$(uci_get network.tr069_wan.device)" || ifn="br-lan"
+	ifn="${ifn%%.*}"
+	[ -r "/sys/class/net/$ifn/address" ] && {
+		head -n 1 "/sys/class/net/$ifn/address" 2>/dev/null | sanitize
+		return 0
+	}
+	return 1
+}
+
+dev_chipid() {
+	local v
+	if [ -r /sys/firmware/devicetree/base/serial-number ]; then
+		v="$(tr -d '\000' < /sys/firmware/devicetree/base/serial-number | sanitize)"
+		[ -n "$v" ] && { printf '%s' "$v"; return 0; }
+	fi
+	v="$(grep -iE -m 1 '^[[:space:]]*(Serial|chipid)[[:space:]]*[:=]' /proc/cpuinfo 2>/dev/null | sed -n 's/^[^:=]*[:=][[:space:]]*//p' | sanitize)"
+	[ -n "$v" ] && { printf '%s' "$v"; return 0; }
+	uci_get easycwmp.@device[0].serial_number
+}
+
+dev_checkkey() {
+	uci_first tr069.main.checkkey tr069.main.dev_checkkey || \
+	{ [ -f /var/run/zte-tr069/checkkey ] && head -n 1 /var/run/zte-tr069/checkkey | sanitize; }
+}
+
+voice_field() {
+	local line="$1"
+	local f="$2"
+	local k="line${line}_${f}"
+	json_file_field /var/run/zte-tr069/voice.json "$k" || \
+	ubus_field voice status "$k" || \
+	uci_get "tr069.voice_${k}"
+}
+
+userinfo_field() {
+	local k="$1"
+	json_file_field /var/run/zte-tr069/userinfo.json "$k" || \
+	ubus_field tr069 userinfo "$k" || \
+	uci_get "tr069.main.userinfo_$k"
+}
+
+iptv_stbmac() {
+	json_file_field /var/run/zte-tr069/iptv.json stbmac || \
+	uci_first zte_iptv.main.stbmac iptv.main.stbmac tr069.main.stbmac
+}
+
 # Resolve a whitelisted source key to a real runtime value.
 resolve_source() {
 	case "$1" in
@@ -129,6 +329,7 @@ resolve_source() {
 		local.cr_path)       cr_path ;;
 		dev.product_class)   uci_get easycwmp.@device[0].product_class ;;
 		iptv.vlan_id)        uci_get zte_iptv.main.vlan_id ;;
+		iptv.stbmac)         iptv_stbmac ;;
 		net.ipmode)
 			if [ -n "$(ipv6_addr)" ]; then printf 'IPv4/IPv6'; else printf 'IPv4'; fi
 			;;
@@ -157,6 +358,39 @@ resolve_source() {
 		pon.status)    pon_field '*status*' status ;;
 		pon.reg_state) pon_field '*reg*state*|*reg_state*' pon_reg_state ;;
 		pon.fiber_state) pon_field '*fiber*' fiber_state ;;
+		voice.line1.enable) voice_field 1 enable ;;
+		voice.line1.status) voice_field 1 status ;;
+		voice.line1.reason) voice_field 1 reason ;;
+		voice.line2.enable) voice_field 2 enable ;;
+		voice.line2.status) voice_field 2 status ;;
+		voice.line2.reason) voice_field 2 reason ;;
+		lan.1.status)     lan_field 1 status ;;
+		lan.1.maxbitrate) lan_field 1 maxbitrate ;;
+		lan.1.nominal)    lan_field 1 nominal ;;
+		lan.2.status)     lan_field 2 status ;;
+		lan.2.maxbitrate) lan_field 2 maxbitrate ;;
+		lan.2.nominal)    lan_field 2 nominal ;;
+		lan.3.status)     lan_field 3 status ;;
+		lan.3.maxbitrate) lan_field 3 maxbitrate ;;
+		lan.3.nominal)    lan_field 3 nominal ;;
+		lan.4.status)     lan_field 4 status ;;
+		lan.4.maxbitrate) lan_field 4 maxbitrate ;;
+		lan.4.nominal)    lan_field 4 nominal ;;
+		wlan.ap.0)     wlan_ap_enable 0 ;;
+		wlan.ap.1)     wlan_ap_enable 1 ;;
+		wlan.ap.2)     wlan_ap_enable 2 ;;
+		wlan.ap.3)     wlan_ap_enable 3 ;;
+		wlan.ap.4)     wlan_ap_enable 4 ;;
+		wlan.ap.9)     wlan_ap_enable 9 ;;
+		dev.mac)       dev_mac ;;
+		dev.chipid)    dev_chipid ;;
+		dev.checkkey)  dev_checkkey ;;
+		userinfo.userid)      userinfo_field userid ;;
+		userinfo.status)      userinfo_field status ;;
+		userinfo.result)      userinfo_field result ;;
+		userinfo.servicename) userinfo_field servicename ;;
+		userinfo.servicenum)  userinfo_field servicenum ;;
+		userinfo.times)       userinfo_field times ;;
 		*) return 1 ;;
 	esac
 }
