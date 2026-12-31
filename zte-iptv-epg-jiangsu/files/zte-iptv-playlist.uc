@@ -42,6 +42,14 @@ const EXTRA_CHANNEL_FILES = [
 	'/etc/zte-iptv-msd/extra-channels.txt',
 	'/usr/share/zte-iptv-msd/extra-channels.txt'
 ];
+// Channel ordering table: one multicast ip:port per line (optional '#'
+// comment). Listed channels come first in that order, unlisted channels
+// keep the portal order afterwards. A user copy in /etc replaces the
+// bundled one, like extra-channels.txt.
+const CHANNEL_ORDER_FILES = [
+	'/etc/zte-iptv-msd/channel-order.txt',
+	'/usr/share/zte-iptv-msd/channel-order.txt'
+];
 let gbk_table_raw = null;
 let gbk_table_loaded = false;
 
@@ -820,7 +828,57 @@ function load_extra_channels(channels) {
 	return out;
 }
 
-function write_m3u(channels, router_ip, port, epg_url, catchup) {
+function load_channel_order() {
+	for (let path in CHANNEL_ORDER_FILES) {
+		let raw = readfile(path);
+		if (raw == null)
+			continue;
+		let addrs = [];
+		let seen = {};
+		let lines = split(raw, /\r?\n/);
+		for (let ln in lines) {
+			let line = trim(split(ln, '#')[0] || '');
+			if (!length(line))
+				continue;
+			let addr = trim(split(line, /[ \t]/)[0] || '');
+			if (!match(addr, /^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$/))
+				continue;
+			if (seen[addr])
+				continue;
+			seen[addr] = true;
+			push(addrs, addr);
+		}
+		// user override file replaces the bundled one
+		return addrs;
+	}
+	return null;
+}
+
+function reorder_channels(channels, order) {
+	let slots = [];
+	let used = {};
+	for (let addr in order) {
+		// first channel with this multicast address takes the slot;
+		// duplicates (e.g. 开机直播专用 shares CCTV1's stream) stay at the end
+		for (let i = 0; i < length(channels); i++) {
+			if (!used[i] && channels[i].target == addr) {
+				used[i] = true;
+				push(slots, channels[i]);
+				break;
+			}
+		}
+	}
+	let out = [];
+	for (let ch in slots)
+		push(out, ch);
+	for (let i = 0; i < length(channels); i++) {
+		if (!used[i])
+			push(out, channels[i]);
+	}
+	return { channels: out, matched: length(slots) };
+}
+
+function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 	let lines = [];
 	if (length(epg_url))
 		push(lines, '#EXTM3U x-tvg-url="' + epg_url + '"');
@@ -834,7 +892,9 @@ function write_m3u(channels, router_ip, port, epg_url, catchup) {
 		if (!length(name))
 			name = '频道';
 		let id = replace('' + (ch.id || ''), /"/g, "'");
-		let no = (ch.no && ch.no > 0) ? ch.no : (count + 1);
+		// When the playlist is reordered, renumber channels sequentially so
+		// players that sort by channel number (Kodi PVR) follow the new order.
+		let no = (sequential || !(ch.no && ch.no > 0)) ? (count + 1) : ch.no;
 		let ext = '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name +
 			'" group-title="IPTV"';
 		if (catchup != null && length(ch.catchup_id || ''))
@@ -865,6 +925,7 @@ function cmd_fetch() {
 		iface_override: trim('' + (s.playlist_itv_iface ?? '')),
 		epg_enabled: ('' + (s.playlist_epg_enabled ?? '1')) != '0',
 		extra_enabled: ('' + (s.playlist_extra_enabled ?? '1')) != '0',
+		order_enabled: ('' + (s.playlist_order_enabled ?? '1')) != '0',
 		catchup_enabled: ('' + (s.playlist_catchup_enabled ?? '1')) != '0',
 		catchup_days: +((s.playlist_catchup_days ?? 3)),
 		catchup_base: trim('' + (s.playlist_catchup_base ?? CATCHUP_BASE)),
@@ -912,6 +973,17 @@ function cmd_fetch() {
 			for (let x in extra)
 				push(channels, x);
 		}
+		let ordered = false;
+		let order_count = 0;
+		if (cfg.order_enabled) {
+			let order = load_channel_order();
+			if (order != null && length(order)) {
+				let res = reorder_channels(channels, order);
+				channels = res.channels;
+				order_count = res.matched;
+				ordered = (order_count > 0);
+			}
+		}
 		let catchup = null;
 		if (cfg.catchup_enabled)
 			catchup = { base: cfg.catchup_base, days: cfg.catchup_days };
@@ -922,7 +994,7 @@ function cmd_fetch() {
 					catchup_count++;
 			}
 		}
-		let count = write_m3u(channels, router_ip, port, epg_url, catchup);
+		let count = write_m3u(channels, router_ip, port, epg_url, catchup, ordered);
 		let st = {
 			ok: true,
 			last_attempt: now,
@@ -931,6 +1003,8 @@ function cmd_fetch() {
 			channel_count: count,
 			raw_channel_count: raw_count,
 			extra_channel_count: extra_count,
+			order_enabled: cfg.order_enabled,
+			ordered_channel_count: order_count,
 			catchup_channel_count: catchup_count,
 			catchup_days: (catchup != null) ? catchup.days : 0,
 			m3u_path: M3U_PATH,

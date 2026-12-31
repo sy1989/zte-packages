@@ -16,6 +16,8 @@ uci -q get zte_msd.main.playlist_epg_enabled >/dev/null 2>&1 || \
 	uci -q set zte_msd.main.playlist_epg_enabled='1'
 uci -q get zte_msd.main.playlist_extra_enabled >/dev/null 2>&1 || \
 	uci -q set zte_msd.main.playlist_extra_enabled='1'
+uci -q get zte_msd.main.playlist_order_enabled >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_order_enabled='1'
 uci -q get zte_msd.main.playlist_catchup_enabled >/dev/null 2>&1 || \
 	uci -q set zte_msd.main.playlist_catchup_enabled='1'
 uci -q get zte_msd.main.playlist_catchup_days >/dev/null 2>&1 || \
