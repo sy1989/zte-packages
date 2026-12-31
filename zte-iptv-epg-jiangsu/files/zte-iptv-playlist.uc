@@ -747,8 +747,16 @@ function set_error(msg) {
 
 function load_extra_channels(channels) {
 	let seen = {};
-	for (let ch in channels)
+	let by_id = {};
+	let by_name = {};
+	for (let ch in channels) {
 		seen[ch.target] = true;
+		if (length(ch.id)) {
+			by_id[ch.id] = ch.id;
+			if (ch.name && by_name[ch.name] == null)
+				by_name[ch.name] = ch.id;
+		}
+	}
 	let out = [];
 	for (let path in EXTRA_CHANNEL_FILES) {
 		let raw = readfile(path);
@@ -770,7 +778,19 @@ function load_extra_channels(channels) {
 			if (seen[target])
 				continue;
 			seen[target] = true;
-			push(out, { id: '', name: name, no: (no > 0 ? no : 0), target: target, mixno: '' });
+			// Optional 4th field: portal channel id or portal channel name
+			// whose EPG (XMLTV channel id) this extra channel reuses.
+			let id = '';
+			if (length(f) >= 4) {
+				let epg_ref = trim(f[3]);
+				if (length(epg_ref)) {
+					if (by_id[epg_ref] != null)
+						id = by_id[epg_ref];
+					else if (by_name[epg_ref] != null)
+						id = by_name[epg_ref];
+				}
+			}
+			push(out, { id: id, name: name, no: (no > 0 ? no : 0), target: target, mixno: '' });
 		}
 		// user override file replaces the bundled one
 		break;
