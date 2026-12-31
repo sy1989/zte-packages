@@ -28,6 +28,10 @@ do_fetch() {
 	trap 'cleanup_temp' EXIT INT TERM
 	ucode "$UCODE" fetch
 	local rc=$?
+	# Served to clients by uhttpd (EPG) and zte-iptv-msd (M3U); the script
+	# runs with umask 077, so make the published files world-readable.
+	chmod 0644 "$WORKDIR/epg_jiangsu.xml" "$WORKDIR/playlist.m3u" \
+		"$WORKDIR/playlist.status.json" 2>/dev/null || true
 	cleanup_temp
 	trap - EXIT INT TERM
 	return "$rc"
