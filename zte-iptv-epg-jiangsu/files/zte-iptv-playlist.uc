@@ -42,10 +42,11 @@ const EXTRA_CHANNEL_FILES = [
 	'/etc/zte-iptv-msd/extra-channels.txt',
 	'/usr/share/zte-iptv-msd/extra-channels.txt'
 ];
-// Channel ordering table: one multicast ip:port per line (optional '#'
-// comment). Listed channels come first in that order, unlisted channels
-// keep the portal order afterwards. A user copy in /etc replaces the
-// bundled one, like extra-channels.txt.
+// Channel ordering / grouping table: one line per multicast address,
+// "ip:port|group-title" (the group is optional, '#' starts a comment).
+// Listed channels come first in that order with that group; unlisted
+// channels keep the portal order and the "IPTV" group afterwards.
+// A user copy in /etc replaces the bundled one, like extra-channels.txt.
 const CHANNEL_ORDER_FILES = [
 	'/etc/zte-iptv-msd/channel-order.txt',
 	'/usr/share/zte-iptv-msd/channel-order.txt'
@@ -833,23 +834,25 @@ function load_channel_order() {
 		let raw = readfile(path);
 		if (raw == null)
 			continue;
-		let addrs = [];
+		let entries = [];
 		let seen = {};
 		let lines = split(raw, /\r?\n/);
 		for (let ln in lines) {
 			let line = trim(split(ln, '#')[0] || '');
 			if (!length(line))
 				continue;
-			let addr = trim(split(line, /[ \t]/)[0] || '');
+			let f = split(line, '|');
+			let addr = trim(f[0] || '');
 			if (!match(addr, /^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$/))
 				continue;
 			if (seen[addr])
 				continue;
 			seen[addr] = true;
-			push(addrs, addr);
+			let group = (length(f) > 1) ? trim(f[1] || '') : '';
+			push(entries, { target: addr, group: group });
 		}
 		// user override file replaces the bundled one
-		return addrs;
+		return entries;
 	}
 	return null;
 }
@@ -857,12 +860,14 @@ function load_channel_order() {
 function reorder_channels(channels, order) {
 	let slots = [];
 	let used = {};
-	for (let addr in order) {
+	for (let entry in order) {
 		// first channel with this multicast address takes the slot;
 		// duplicates (e.g. 开机直播专用 shares CCTV1's stream) stay at the end
 		for (let i = 0; i < length(channels); i++) {
-			if (!used[i] && channels[i].target == addr) {
+			if (!used[i] && channels[i].target == entry.target) {
 				used[i] = true;
+				if (length(entry.group || ''))
+					channels[i].group = entry.group;
 				push(slots, channels[i]);
 				break;
 			}
@@ -895,8 +900,12 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 		// When the playlist is reordered, renumber channels sequentially so
 		// players that sort by channel number (Kodi PVR) follow the new order.
 		let no = (sequential || !(ch.no && ch.no > 0)) ? (count + 1) : ch.no;
+		let group = trim('' + (ch.group || ''));
+		if (!length(group))
+			group = 'IPTV';
+		group = replace(group, /"/g, "'");
 		let ext = '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name +
-			'" group-title="IPTV"';
+			'" group-title="' + group + '"';
 		if (catchup != null && length(ch.catchup_id || ''))
 			ext += ' catchup="default" catchup-days="' + catchup.days +
 				'" catchup-source="' + catchup.base + ch.catchup_id + CATCHUP_QUERY + '"';
@@ -984,6 +993,15 @@ function cmd_fetch() {
 				ordered = (order_count > 0);
 			}
 		}
+		let group_count = 0;
+		let groups_seen = {};
+		for (let ch in channels) {
+			let g = length(ch.group || '') ? ch.group : 'IPTV';
+			if (!groups_seen[g]) {
+				groups_seen[g] = true;
+				group_count++;
+			}
+		}
 		let catchup = null;
 		if (cfg.catchup_enabled)
 			catchup = { base: cfg.catchup_base, days: cfg.catchup_days };
@@ -1005,6 +1023,7 @@ function cmd_fetch() {
 			extra_channel_count: extra_count,
 			order_enabled: cfg.order_enabled,
 			ordered_channel_count: order_count,
+			group_count: group_count,
 			catchup_channel_count: catchup_count,
 			catchup_days: (catchup != null) ? catchup.days : 0,
 			m3u_path: M3U_PATH,
