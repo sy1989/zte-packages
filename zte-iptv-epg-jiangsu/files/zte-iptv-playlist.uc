@@ -30,6 +30,31 @@ const DEFAULT_AUTH_HOST = 'itv.jsinfo.net:8298';
 // Full URL: <CATCHUP_BASE><contentid>/index.m3u8?Playtype=1&Playseek=...
 const CATCHUP_BASE = 'http://180.96.165.41:6060/00000002/';
 const CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek={utc:YmdHMS}-{utcend:YmdHMS}';
+// Content ids whose catch-up (回看) returns HTTP 404 on the Jiangsu server
+// (tested 2026-12-31 on the Yancheng account). They are 4K SDR/HDR channels
+// whose portal ChannelSDP carries an id the catch-up gateway does not serve;
+// writing catchup-source for them breaks live playback in players that use
+// catchup for live TV (Kodi "play EPG as live"), so skip them.
+const NO_CATCHUP_IDS = [
+	'01000000000000000000000239595559', // 东方卫视4KHDR
+	'01000000000000000000000237706555', // 北京卫视4KHDR
+	'01000000000000000000000239595444', // 四川卫视4KHDR
+	'01000000000000000000000239595563', // 山东卫视4KHDR
+	'01000000000000000000000238060080', // 广东卫视4KHDR
+	'01000000000000000000000238866526', // 江苏卫视4KHDR
+	'01000000000000000000000239595122', // 浙江卫视4KHDR
+	'01000000000000000000000238060232', // 深圳卫视4KHDR
+	'01000000000000000000000239595496', // 湖南卫视4KHDR
+	'01000000000000000000000239595112', // 浙江卫视4KSDR
+	'01000000000000000000000239595494'  // 湖南卫视4KSDR
+];
+
+function catchup_ok(id) {
+	for (let x in NO_CATCHUP_IDS)
+		if (x == id)
+			return false;
+	return true;
+}
 // GBK -> Unicode table (126 lead bytes x 190 trail bytes, little-endian uint16).
 // musl iconv on OpenWrt has no GBK conversion, so prevue_list.jsp (charset=GBK)
 // is decoded with this table before JSON parsing.
@@ -906,7 +931,7 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 		group = replace(group, /"/g, "'");
 		let ext = '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name +
 			'" group-title="' + group + '"';
-		if (catchup != null && length(ch.catchup_id || ''))
+		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id))
 			ext += ' catchup="default" catchup-days="' + catchup.days +
 				'" catchup-source="' + catchup.base + ch.catchup_id + CATCHUP_QUERY + '"';
 		push(lines, ext + ',' + name);
@@ -1008,7 +1033,7 @@ function cmd_fetch() {
 		let catchup_count = 0;
 		if (catchup != null) {
 			for (let ch in channels) {
-				if (length(ch.catchup_id || ''))
+				if (length(ch.catchup_id || '') && catchup_ok(ch.catchup_id))
 					catchup_count++;
 			}
 		}
