@@ -10,6 +10,8 @@ host="$(uci -q get zte_msd.main.playlist_auth_host 2>/dev/null || true)"
 if [ -z "$host" ]; then
 	uci -q set zte_msd.main.playlist_auth_host='itv.jsinfo.net:8298'
 fi
+uci -q get zte_msd.main.playlist_interval >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_interval='3600'
 uci -q get zte_msd.main.playlist_epg_enabled >/dev/null 2>&1 || \
 	uci -q set zte_msd.main.playlist_epg_enabled='1'
 uci -q get zte_msd.main.playlist_epg_days >/dev/null 2>&1 || \

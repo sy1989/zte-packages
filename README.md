@@ -353,7 +353,7 @@ Portal 认证链（`zte-iptv-playlist.uc`）：
 4. `getServiceList` → EPG `index.jsp` → 负载均衡页（下发 `JSESSIONID` + `X-Frame-SessionID`）→ `funcportalauth.jsp` → `frameset_judger.jsp` → `frameset_builder.jsp`，解析 212 个频道（`ChannelID` / `ChannelName` / `ChannelURL=igmp://...` / `mixNo`）；
 5. `prevue_list.jsp?channelcode=<ChannelID>&dateindex=<0..8>` 拉节目单，响应是 **GBK**，用内置 `gbk2uni.bin` 解码后写 XMLTV `<tv>`（每频道 0..8 天对应今天倒数到 8 天前，`dateindex` 0 为今天）。
 
-M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播地址:端口>`，由 `zte-iptv-msd` 4022 转为 HTTP 流；EPG 写到 `/var/run/zte-iptv-msd/epg_jiangsu.xml`，`/www/epg_jiangsu.xml` 软链向它，M3U 头 `x-tvg-url` 指向该地址。守护进程只在 `zte_msd.main.playlist_enabled=1` 时被 `/etc/init.d/zte-iptv-msd` 拉起，EPG 只在从未成功、距上次成功超过 `playlist_epg_interval` 秒或文件丢失时重拉（1 天节目约 1.5 分钟；通道表本身约 2 秒）。
+M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播地址:端口>`，由 `zte-iptv-msd` 4022 转为 HTTP 流；EPG 写到 `/var/run/zte-iptv-msd/epg_jiangsu.xml`，`/www/epg_jiangsu.xml` 软链向它，M3U 头 `x-tvg-url` 指向该地址。守护进程只在 `zte_msd.main.playlist_enabled=1` 时被 `/etc/init.d/zte-iptv-msd` 拉起，EPG 只在从未成功、距上次成功超过 `playlist_epg_interval` 秒或文件丢失时重拉（1 天节目实测约 2~4 分钟；通道表与 M3U 本身约 2 秒）。
 
 配置（`/etc/config/zte_msd` 的 `main` 段；也可在 LuCI「播放列表获取」页填写）：
 
@@ -366,7 +366,7 @@ M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播
 | `playlist_auth_host` | 认证服务器，默认 `itv.jsinfo.net:8298`（未设置时由 uci-defaults 自动写入） |
 | `playlist_itv_iface` | 可选，手动指定 ITV 接口；默认按 `network.zte_iptv_wan.device` → `br-iptv` → `pon.<vlan_id>` 探测有 IPv4 地址的接口 |
 | `playlist_enabled` | 1 = 启用拉取守护 |
-| `playlist_interval` | 频道表刷新间隔秒（0 = 仅手动，最小 60） |
+| `playlist_interval` | 频道表/M3U 刷新间隔秒，默认 3600（1 小时，0 = 仅手动，最小 60）；只做 Portal 认证+频道表，约 2 秒，EPG 另由 `playlist_epg_interval` 控制 |
 | `playlist_epg_enabled` | 1 = 同时生成节目单（默认 1） |
 | `playlist_epg_days` | 节目单天数 1..9（默认 3） |
 | `playlist_epg_interval` | 节目单刷新间隔秒（默认 21600 = 6 小时） |

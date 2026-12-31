@@ -45,7 +45,7 @@ run_locked() {
 }
 
 cmd_daemon() {
-	local next=0 interval=900 now rem enabled
+	local next=0 interval=3600 now rem enabled
 	mkdir -p "$WORKDIR"
 	while :; do
 		enabled="$(uci -q get zte_msd.main.playlist_enabled 2>/dev/null || echo 0)"
@@ -53,9 +53,9 @@ cmd_daemon() {
 			sleep 30
 			continue
 		fi
-		interval="$(uci -q get zte_msd.main.playlist_interval 2>/dev/null || echo 900)"
+		interval="$(uci -q get zte_msd.main.playlist_interval 2>/dev/null || echo 3600)"
 		case "$interval" in
-			''|*[!0-9]*) interval=900 ;;
+			''|*[!0-9]*) interval=3600 ;;
 		esac
 		if [ "$interval" -gt 0 ] && [ "$interval" -lt 60 ]; then
 			interval=60
