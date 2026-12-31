@@ -1,0 +1,224 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IPTV 网页播放器 · zte-iptv-msd</title>
+<style>
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans SC",sans-serif;margin:0;background:#f5f7fb;color:#1f2937}
+.wrap{max-width:1000px;margin:0 auto;padding:20px 16px 32px}
+.topbar{display:flex;flex-wrap:wrap;gap:8px 16px;justify-content:space-between;align-items:center;margin-bottom:12px;font-size:14px}
+a{color:#1d4ed8;text-decoration:none}
+a:hover{text-decoration:underline}
+h1{font-size:20px;margin:8px 0 6px}
+.meta{font-size:13px;color:#4b5563;word-break:break-all;margin-bottom:12px}
+.player-box{background:#0b1020;border-radius:12px;overflow:hidden;box-shadow:0 4px 18px rgba(15,23,42,.12)}
+video{display:block;width:100%;max-height:70vh;min-height:220px;background:#000;aspect-ratio:16/9;outline:none}
+.status{padding:10px 14px;font-size:13px;line-height:1.5;color:#dbeafe;background:#111827}
+.status.error{color:#fecaca;background:#3f1717}
+.actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:14px 0}
+button.btn,a.btn{appearance:none;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0f172a;padding:7px 12px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block;line-height:1.35}
+button.btn:hover,a.btn:hover{background:#eff6ff;text-decoration:none}
+button.btn:disabled{opacity:.5;cursor:not-allowed}
+.hint{font-size:12.5px;line-height:1.65;color:#4b5563;background:#eef2ff;border:1px solid #c7d2fe;border-radius:8px;padding:10px 12px}
+@media (prefers-color-scheme:dark){
+  body{background:#0f172a;color:#e5e7eb}
+  .meta,.hint{color:#cbd5e1}
+  .hint{background:#1e293b;border-color:#334155}
+  button.btn,a.btn{background:#1e293b;border-color:#475569;color:#e2e8f0}
+  button.btn:hover,a.btn:hover{background:#334155}
+  a{color:#93c5fd}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <a href="/" data-token-url="/">← 返回频道列表</a>
+    <span><a href="/playlist.m3u" data-token-url="/playlist.m3u">playlist.m3u</a> · <a href="/iptv.m3u" data-token-url="/iptv.m3u">iptv.m3u</a> · <a href="/status" data-token-url="/status">状态页</a></span>
+  </div>
+  <h1 id="ch-name">IPTV 网页播放器</h1>
+  <div class="meta">正在播放：<strong id="ch-name-inline">-</strong> · 流地址：<code id="ch-url">-</code></div>
+  <div class="player-box">
+    <video id="video" controls autoplay playsinline></video>
+    <div id="status" class="status">正在初始化播放器...</div>
+  </div>
+  <div class="actions">
+    <button id="retry" class="btn" type="button">重新连接</button>
+    <a id="raw-link" class="btn" href="#" target="_blank" rel="noopener noreferrer">直接打开流（PotPlayer / VLC）</a>
+    <a class="btn" href="/playlist.m3u" data-token-url="/playlist.m3u">打开 / 下载 M3U</a>
+  </div>
+  <p class="hint">网页播放器使用本机自托管的 mpegts.js + MSE 播放 MPEG-TS 直播流。浏览器通常只支持 H.264/AAC 等编码；4K HEVC 频道可能黑屏或提示不支持，请使用 PotPlayer / VLC 打开上方直链或 M3U。4022 默认无鉴权；若在插件里设置了播放 token，请从带 token 的频道页/状态页打开本页面。</p>
+</div>
+<script>
+(function () {
+  'use strict';
+  var video = document.getElementById('video');
+  var statusEl = document.getElementById('status');
+  var nameEl = document.getElementById('ch-name');
+  var nameInlineEl = document.getElementById('ch-name-inline');
+  var urlEl = document.getElementById('ch-url');
+  var rawLink = document.getElementById('raw-link');
+  var retryBtn = document.getElementById('retry');
+  var player = null;
+
+  function setStatus(msg, isError) {
+    statusEl.textContent = msg;
+    statusEl.className = 'status' + (isError ? ' error' : '');
+  }
+
+  function getParam(name) {
+    try {
+      return new URLSearchParams(window.location.search).get(name) || '';
+    } catch (e) {
+      var q = window.location.search.replace(/^\?/, '');
+      if (!q) return '';
+      var parts = q.split('&');
+      for (var i = 0; i < parts.length; i++) {
+        var kv = parts[i].split('=');
+        if (decodeURIComponent(kv[0] || '') === name)
+          return decodeURIComponent((kv.slice(1).join('=') || '').replace(/\+/g, ' '));
+      }
+      return '';
+    }
+  }
+
+  var pageToken = getParam('token') || getParam('r2h-token') || '';
+
+  function withToken(u) {
+    if (!u || !pageToken) return u;
+    if (/[?&](token|r2h-token)=/.test(u)) return u;
+    return u + (u.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(pageToken);
+  }
+
+  var tokenLinks = document.querySelectorAll('[data-token-url]');
+  for (var li = 0; li < tokenLinks.length; li++)
+    tokenLinks[li].setAttribute('href', withToken(tokenLinks[li].getAttribute('data-token-url')));
+
+  function destroyPlayer() {
+    if (!player) return;
+    try { player.pause(); } catch (e) {}
+    try { player.unload(); } catch (e) {}
+    try { player.detachMediaElement(); } catch (e) {}
+    try { player.destroy(); } catch (e) {}
+    player = null;
+  }
+
+  var channelName = getParam('name') || 'IPTV 频道';
+  var rawUrl = getParam('url') || '';
+  nameEl.textContent = channelName;
+  nameInlineEl.textContent = channelName;
+  document.title = channelName + ' · IPTV 网页播放器';
+
+  var streamUrl = '';
+  try {
+    var u = new URL(rawUrl, window.location.origin);
+    if (u.origin !== window.location.origin)
+      throw new Error('仅允许播放同源流地址');
+    if (!/^\/(rtp|udp)\//.test(u.pathname))
+      throw new Error('不支持的流地址（需要 /rtp/... 或 /udp/...）');
+    streamUrl = withToken(u.pathname + u.search);
+  } catch (e) {
+    urlEl.textContent = rawUrl || '-';
+    retryBtn.disabled = true;
+    setStatus('无效的播放地址：' + (e && e.message ? e.message : e) + '，请返回频道列表重新选择。', true);
+    return;
+  }
+  urlEl.textContent = streamUrl;
+  rawLink.href = streamUrl;
+  var playerUrl = window.location.origin + streamUrl;
+
+  video.addEventListener('error', function () {
+    setStatus('视频元素报错（可能浏览器不支持该编码或流中断）。若为 4K HEVC，请使用 PotPlayer / VLC 打开直链。', true);
+  });
+
+  var mpegtsLoading = false;
+  var mpegtsCallbacks = [];
+  function loadMpegts(cb) {
+    if (typeof window.mpegts !== 'undefined') {
+      cb(true);
+      return;
+    }
+    mpegtsCallbacks.push(cb);
+    if (mpegtsLoading) return;
+    mpegtsLoading = true;
+    var s = document.createElement('script');
+    s.src = withToken('/mpegts.min.js');
+    s.async = true;
+    s.onload = function () {
+      mpegtsLoading = false;
+      var cbs = mpegtsCallbacks.splice(0);
+      for (var i = 0; i < cbs.length; i++) cbs[i](true);
+    };
+    s.onerror = function () {
+      mpegtsLoading = false;
+      var cbs = mpegtsCallbacks.splice(0);
+      for (var i = 0; i < cbs.length; i++) cbs[i](false);
+    };
+    document.head.appendChild(s);
+  }
+
+  function play() {
+    destroyPlayer();
+    setStatus('正在加载播放器组件...', false);
+    loadMpegts(function (ok) {
+      if (!ok || typeof window.mpegts === 'undefined') {
+        setStatus('未加载到自托管 mpegts.js（/mpegts.min.js），请使用下方直链在 PotPlayer / VLC 中播放。', true);
+        return;
+      }
+      if (!window.mpegts.isSupported()) {
+        setStatus('当前浏览器不支持 MSE/H.264 播放，请使用下方直链在 PotPlayer / VLC 中播放。', true);
+        return;
+      }
+      setStatus('正在连接流并缓冲，请稍候...', false);
+      try {
+        player = window.mpegts.createPlayer({
+          type: 'mpegts',
+          isLive: true,
+          url: playerUrl
+        }, {
+          enableWorker: true,
+          enableStashBuffer: false,
+          lazyLoad: false,
+          autoCleanupSourceBuffer: true,
+          liveBufferLatencyChasing: true,
+          liveBufferLatencyMaxLatency: 3.0,
+          liveBufferLatencyMinRemain: 0.5
+        });
+        player.on(window.mpegts.Events.ERROR, function (type, detail, info) {
+          setStatus('播放失败：' + type + ' / ' + detail + (info ? ' (' + JSON.stringify(info) + ')' : '') +
+            '。若为 4K HEVC 或浏览器不支持该编码，请使用 PotPlayer / VLC 打开下方直链或 M3U。', true);
+        });
+        player.on(window.mpegts.Events.LOADING_COMPLETE, function () {
+          setStatus('直播流已结束；可点击「重新连接」或返回频道列表。', true);
+        });
+        player.on(window.mpegts.Events.MEDIA_INFO, function (info) {
+          if (window.console) console.log('mpegts media_info', info);
+        });
+        video.addEventListener('playing', function () {
+          setStatus('正在播放：' + channelName, false);
+        }, { once: true });
+        player.attachMediaElement(video);
+        player.load();
+        var pp = player.play();
+        if (pp && typeof pp.catch === 'function') {
+          pp.catch(function () {
+            setStatus('流已加载，但浏览器阻止自动播放：请点击视频上的播放按钮。', false);
+          });
+        }
+      } catch (e) {
+        setStatus('播放器初始化失败：' + (e && e.message ? e.message : e) + '，请使用 PotPlayer / VLC 打开直链。', true);
+      }
+    });
+  }
+
+  retryBtn.addEventListener('click', play);
+  window.addEventListener('beforeunload', destroyPlayer);
+  play();
+})();
+</script>
+</body>
+</html>

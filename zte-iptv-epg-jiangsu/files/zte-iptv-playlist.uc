@@ -1,0 +1,896 @@
+// SPDX-License-Identifier: Apache-2.0
+// Jiangsu Telecom IPTV portal playlist / EPG fetcher for zte-iptv-msd
+// (optional zte-iptv-epg-jiangsu extension package).
+// Runs under standalone ucode; uses curl + openssl (no Python).
+//
+// Tested against the Jiangsu Telecom (Yancheng) ITV portal:
+//   /auth (CTCGetAuthInfo) -> 3DES Authenticator -> /uploadAuthInfo ->
+//   getServiceList -> EPG index.jsp -> load-balanced index.jsp ->
+//   funcportalauth.jsp -> frameset_builder.jsp (channel table) ->
+//   prevue_list.jsp (program guide, dateindex 0..8 = today..-8d).
+//
+// The ITV IPv4 source address is taken from the existing router-side IPoE
+// session managed by zte-iptv-ctl (zte_iptv_wan on br-iptv / pon.<vlan>);
+// this package never dials a second IPoE session of its own.
+
+import { popen, readfile, writefile, unlink, rename, stat, mkdir } from 'fs';
+import { cursor } from 'uci';
+
+const WORKDIR = '/var/run/zte-iptv-msd';
+const M3U_PATH = WORKDIR + '/playlist.m3u';
+const STATUS_PATH = WORKDIR + '/playlist.status.json';
+const EPG_PATH = WORKDIR + '/epg_jiangsu.xml';
+const TMP_BODY = WORKDIR + '/.playlist.http.body';
+const TMP_HDR = WORKDIR + '/.playlist.http.hdr';
+const TMP_JAR = WORKDIR + '/.playlist.cookies';
+const USER_AGENT = 'Mozilla/5.0 (Linux; Android 17; Apple TV) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Safari/537.36';
+const DEFAULT_AUTH_HOST = 'itv.jsinfo.net:8298';
+// GBK -> Unicode table (126 lead bytes x 190 trail bytes, little-endian uint16).
+// musl iconv on OpenWrt has no GBK conversion, so prevue_list.jsp (charset=GBK)
+// is decoded with this table before JSON parsing.
+const GBK_TABLE_PATH = '/usr/share/zte-iptv-msd/gbk2uni.bin';
+const GBK_TABLE_SIZE = 126 * 190 * 2;
+let gbk_table_raw = null;
+let gbk_table_loaded = false;
+
+function shq(s) {
+	let out = "'";
+	for (let i = 0; i < length(s); i++) {
+		let ch = substr(s, i, 1);
+		if (ch == "'")
+			out += "'\\''";
+		else
+			out += ch;
+	}
+	return out + "'";
+}
+
+function urlencode(s) {
+	let out = '';
+	for (let i = 0; i < length(s); i++) {
+		let c = ord(s, i);
+		let ch = substr(s, i, 1);
+		if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+		    c == 45 || c == 95 || c == 46 || c == 126) {
+			out += ch;
+		} else {
+			out += sprintf('%%%02X', c);
+		}
+	}
+	return out;
+}
+
+function encode_form(pairs) {
+	let out = [];
+	for (let i = 0; i < length(pairs); i++)
+		push(out, urlencode(pairs[i][0]) + '=' + urlencode(pairs[i][1]));
+	return join('&', out);
+}
+
+function html_unescape(s) {
+	let t = s;
+	t = replace(t, /&quot;/g, '"');
+	t = replace(t, /&#39;/g, "'");
+	t = replace(t, /&apos;/g, "'");
+	t = replace(t, /&lt;/g, '<');
+	t = replace(t, /&gt;/g, '>');
+	t = replace(t, /&amp;/g, '&');
+	return t;
+}
+
+function xml_escape(s) {
+	let out = '';
+	for (let i = 0; i < length(s); i++) {
+		let ch = substr(s, i, 1);
+		if (ch == '&')
+			out += '&amp;';
+		else if (ch == '<')
+			out += '&lt;';
+		else if (ch == '>')
+			out += '&gt;';
+		else if (ch == '"')
+			out += '&quot;';
+		else if (ch == "'")
+			out += '&apos;';
+		else {
+			let c = ord(ch, 0);
+			if (c == 9 || c == 10 || c == 13 || c >= 32)
+				out += ch;
+			else
+				out += ' ';
+		}
+	}
+	return out;
+}
+
+function gbk_table() {
+	if (!gbk_table_loaded) {
+		gbk_table_loaded = true;
+		let raw = readfile(GBK_TABLE_PATH);
+		if (raw && length(raw) >= GBK_TABLE_SIZE)
+			gbk_table_raw = raw;
+	}
+	return gbk_table_raw;
+}
+
+function utf8_cp(cp) {
+	if (cp < 0x80)
+		return sprintf('%c', cp);
+	if (cp < 0x800)
+		return sprintf('%c%c', 0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+	if (cp < 0x10000)
+		return sprintf('%c%c%c', 0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+	return sprintf('%c%c%c%c', 0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F),
+		0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+}
+
+function gbk_to_utf8(s) {
+	let tbl = gbk_table();
+	if (tbl == null)
+		return s;
+	let n = length(s);
+	let out = '';
+	let buf = [];
+	let i = 0;
+	while (i < n) {
+		let b = ord(s, i);
+		if (b < 0x80) {
+			push(buf, substr(s, i, 1));
+			i++;
+		} else if (b == 0x80) {
+			push(buf, utf8_cp(0x20AC));
+			i++;
+		} else if (b >= 0x81 && b <= 0xFE && i + 1 < n) {
+			let b2 = ord(s, i + 1);
+			if (b2 >= 0x30 && b2 <= 0x39) {
+				// GB18030 4-byte sequence (character outside GBK): consume, emit U+FFFD
+				push(buf, utf8_cp(0xFFFD));
+				i += (i + 3 < n) ? 4 : (n - i);
+			} else if (b2 >= 0x40 && b2 <= 0xFE && b2 != 0x7F) {
+				let ti = (b2 < 0x7F) ? (b2 - 0x40) : (b2 - 0x41);
+				let off = ((b - 0x81) * 190 + ti) * 2;
+				let cp = ord(tbl, off) | (ord(tbl, off + 1) << 8);
+				if (cp == 0)
+					cp = 0xFFFD;
+				push(buf, utf8_cp(cp));
+				i += 2;
+			} else {
+				push(buf, utf8_cp(0xFFFD));
+				i++;
+			}
+		} else {
+			push(buf, utf8_cp(0xFFFD));
+			i++;
+		}
+		if (length(buf) >= 1024) {
+			out += join('', buf);
+			buf = [];
+		}
+	}
+	if (length(buf) > 0)
+		out += join('', buf);
+	return out;
+}
+
+function get_attr(tag, name) {
+	let low = lc(tag);
+	name = lc(name);
+	let from = 0;
+	while (from < length(low)) {
+		let i0 = index(substr(low, from), name);
+		if (i0 < 0)
+			return null;
+		let i = from + i0;
+		let before = (i == 0) ? ' ' : substr(low, i - 1, 1);
+		let afterIdx = i + length(name);
+		let after = (afterIdx >= length(low)) ? ' ' : substr(low, afterIdx, 1);
+		if (match(before, /[a-z0-9_-]/) || match(after, /[a-z0-9_-]/)) {
+			from = afterIdx;
+			continue;
+		}
+		let j = afterIdx;
+		while (j < length(low) && match(substr(low, j, 1), /[ \t\r\n]/))
+			j++;
+		if (substr(low, j, 1) != '=') {
+			from = afterIdx;
+			continue;
+		}
+		j++;
+		while (j < length(low) && match(substr(low, j, 1), /[ \t\r\n]/))
+			j++;
+		let q = substr(low, j, 1);
+		if (q == '"' || q == "'") {
+			let end = index(substr(low, j + 1), q);
+			if (end < 0)
+				return null;
+			return html_unescape(substr(tag, j + 1, end));
+		}
+		let k = j;
+		while (k < length(low) && !match(substr(low, k, 1), /[ \t\r\n>]/))
+			k++;
+		return html_unescape(substr(tag, j, k - j));
+	}
+	return null;
+}
+
+function url_join(base, rel) {
+	rel = trim(rel || '');
+	if (!length(rel))
+		return base;
+	if (match(rel, /^https?:\/\//))
+		return rel;
+	let bm = match(base, /^(https?:\/\/[^\/]+)(.*)$/);
+	if (!bm)
+		return rel;
+	let origin = bm[1];
+	let path = bm[2] || '';
+	if (substr(rel, 0, 1) == '/')
+		return origin + rel;
+	let q = index(path, '?');
+	if (q >= 0)
+		path = substr(path, 0, q);
+	let slash = 0;
+	for (let i = 0; i < length(path); i++)
+		if (substr(path, i, 1) == '/')
+			slash = i;
+	let dir = (slash > 0) ? substr(path, 0, slash + 1) : '/';
+	return origin + dir + rel;
+}
+
+function origin_of(url) {
+	let m = match(url || '', /^(https?:\/\/[^\/]+)/);
+	return m ? m[1] : '';
+}
+
+function parse_forms(body, base_url) {
+	let forms = [];
+	let low = lc(body);
+	let pos = 0;
+	while (pos < length(body)) {
+		let sub = substr(low, pos);
+		let s0 = index(sub, '<form');
+		if (s0 < 0)
+			break;
+		let s = pos + s0;
+		let gt = index(substr(low, s), '>');
+		if (gt < 0)
+			break;
+		gt = s + gt;
+		let tag = substr(body, s, gt - s + 1);
+		let action = get_attr(tag, 'action') || '';
+		let method = lc(get_attr(tag, 'method') || 'get');
+		let rest = substr(low, gt + 1);
+		let e0 = index(rest, '</form');
+		let end = (e0 >= 0) ? (gt + 1 + e0) : length(body);
+		let seg = substr(body, gt + 1, end - gt - 1);
+		let lowseg = lc(seg);
+		let fields = [];
+		let ipos = 0;
+		while (ipos < length(seg)) {
+			let si0 = index(substr(lowseg, ipos), '<input');
+			if (si0 < 0)
+				break;
+			let is = ipos + si0;
+			let igt0 = index(substr(seg, is), '>');
+			if (igt0 < 0)
+				break;
+			let igt = is + igt0;
+			let itag = substr(seg, is, igt - is + 1);
+			let name = get_attr(itag, 'name');
+			if (name != null)
+				push(fields, [name, get_attr(itag, 'value') || '']);
+			ipos = igt + 1;
+		}
+		push(forms, { action: url_join(base_url, action), method: method, fields: fields });
+		pos = end + 7;
+	}
+	return forms;
+}
+
+function parse_header_value(header_text, name) {
+	let lines = split(header_text || '', /\r?\n/);
+	let val = '';
+	let lname = lc(name);
+	for (let l in lines) {
+		let p = index(l, ':');
+		if (p <= 0)
+			continue;
+		if (lc(trim(substr(l, 0, p))) == lname)
+			val = trim(substr(l, p + 1));
+	}
+	return val;
+}
+
+function http_request(opts) {
+	let method = (opts.method || 'GET');
+	let url = opts.url;
+	unlink(TMP_BODY);
+	unlink(TMP_HDR);
+	let cmd = 'curl -sS -L --max-redirs 6 --connect-timeout 8 --max-time 25 --noproxy "*" -A ' + shq(USER_AGENT);
+	if (opts.iface)
+		cmd += ' --interface ' + shq(opts.iface);
+	cmd += ' -D ' + shq(TMP_HDR) + ' -o ' + shq(TMP_BODY) + " -w '%{http_code} %{url_effective}'";
+	if (opts.cookie_jar)
+		cmd += ' -c ' + shq(TMP_JAR) + ' -b ' + shq(TMP_JAR);
+	if (opts.headers) {
+		for (let h in opts.headers)
+			cmd += ' -H ' + shq(h);
+	}
+	if (opts.form != null) {
+		let body = encode_form(opts.form);
+		if (method == 'POST') {
+			cmd += " -H 'Content-Type: application/x-www-form-urlencoded'";
+			cmd += ' --data-raw ' + shq(body);
+		} else {
+			url += (index(url, '?') >= 0 ? '&' : '?') + body;
+		}
+	}
+	cmd += ' ' + shq(url);
+	let fd = popen(cmd, 'r');
+	if (!fd)
+		return { code: 0, url: url, body: '', headers: '', error: '无法执行 curl' };
+	let out = fd.read('all') || '';
+	fd.close();
+	let parts = split(trim(out), /[ \t\r\n]+/);
+	let code = (length(parts) > 0 && match(parts[0], /^[0-9]+$/)) ? +parts[0] : 0;
+	let final_url = (length(parts) > 1) ? parts[1] : url;
+	let body = readfile(TMP_BODY) || '';
+	let headers = readfile(TMP_HDR) || '';
+	unlink(TMP_BODY);
+	unlink(TMP_HDR);
+	return { code: code, url: final_url, body: body, headers: headers };
+}
+
+function normalize_mac(mac) {
+	let hex = replace(mac || '', /[^0-9A-Fa-f]/g, '');
+	if (length(hex) != 12)
+		return uc(trim(mac || ''));
+	hex = uc(hex);
+	let out = [];
+	for (let i = 0; i < 12; i += 2)
+		push(out, substr(hex, i, 2));
+	return join(':', out);
+}
+
+function rand8() {
+	let u = readfile('/proc/sys/kernel/random/uuid') || '';
+	let digits = replace(u, /[^0-9]/g, '');
+	if (length(digits) < 8)
+		return sprintf('%08d', (time() * 7919 + 1234567) % 100000000);
+	return substr(digits, 0, 8);
+}
+
+function build_authenticator(cfg, authinfo) {
+	let pad = cfg.password;
+	if (length(pad) > 24)
+		pad = substr(pad, 0, 24);
+	while (length(pad) < 24)
+		pad += '0';
+	let keyhex = '';
+	for (let i = 0; i < 24; i++)
+		keyhex += sprintf('%02x', ord(pad, i));
+	// RAND$AuthInfo$UserID$STBID$IPTV_IP$MAC$$CTC (3DES-EDE ECBs, key = password right-padded with '0').
+	let plain = rand8() + '$' + authinfo + '$' + cfg.userid + '$' + cfg.stbid + '$' +
+		cfg.itv_ip + '$' + cfg.mac + '$$CTC';
+	let tail = " | hexdump -ve '1/1 \"%02x\"'";
+	let cmd = "printf '%s' " + shq(plain) +
+		' | openssl enc -des-ede3-ecb -K ' + shq(keyhex) + ' -nosalt 2>/dev/null' + tail;
+	let fd = popen(cmd, 'r');
+	let out = fd ? trim(fd.read('all') || '') : '';
+	if (fd)
+		fd.close();
+	if (!length(out) || !match(out, /^[0-9a-f]+$/)) {
+		// OpenSSL 3 may need the legacy provider for 3DES.
+		cmd = "printf '%s' " + shq(plain) +
+			' | openssl enc -des-ede3-ecb -provider legacy -provider default -K ' +
+			shq(keyhex) + ' -nosalt 2>/dev/null' + tail;
+		fd = popen(cmd, 'r');
+		out = fd ? trim(fd.read('all') || '') : '';
+		if (fd)
+			fd.close();
+	}
+	if (!length(out) || !match(out, /^[0-9a-f]+$/))
+		die('3DES authenticator 加密失败（请检查 openssl-util）');
+	return uc(out);
+}
+
+function js_config_value(body, key) {
+	let ms = match(body, /(CTC|js)SetConfig\s*\(\s*'([^']*)'\s*,\s*'([^']*)'/g);
+	if (!ms)
+		return '';
+	for (let m in ms) {
+		if (m[2] == key)
+			return html_unescape(m[3]);
+	}
+	return '';
+}
+
+function convert_igmp_url(url) {
+	let m = match(url || '', /^(igmp|rtp):\/\/(@)?([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)/);
+	if (!m)
+		return '';
+	return m[3] + ':' + m[4];
+}
+
+function resolve_itv(override) {
+	let c = cursor();
+	let cands = [];
+	if (length(override))
+		push(cands, override);
+	let wan_dev = c.get('network', 'zte_iptv_wan', 'device');
+	if (wan_dev != null && length('' + wan_dev))
+		push(cands, '' + wan_dev);
+	push(cands, 'br-iptv');
+	let vid = c.get('zte_iptv', 'main', 'vlan_id');
+	if (vid != null && match('' + vid, /^[0-9]+$/))
+		push(cands, 'pon.' + vid);
+	for (let d in cands) {
+		let dev = trim(d || '');
+		if (!length(dev) || stat('/sys/class/net/' + dev) == null)
+			continue;
+		let fd = popen('ip -4 -o addr show dev ' + shq(dev) + ' 2>/dev/null', 'r');
+		let out = fd ? (fd.read('all') || '') : '';
+		if (fd)
+			fd.close();
+		let m = match(out, /inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\//);
+		if (m)
+			return { iface: dev, ip: m[1] };
+	}
+	return null;
+}
+
+function parse_portal_channels(body) {
+	let info_map = {};
+	let ims = match(body, /jsSetChannelInfo\s*\(\s*'([^']*)'\s*,\s*'[^']*'\s*,\s*'[^']*'\s*,\s*'[^']*'\s*,\s*'([^']*)'/g);
+	if (ims) {
+		for (let m in ims)
+			info_map[m[2]] = m[1];
+	}
+	let out = [];
+	let ms = match(body, /jsSetConfig\s*\(\s*'Channel'\s*,\s*'([^']*)'\s*\)/g);
+	if (!ms)
+		return out;
+	for (let m in ms) {
+		let raw = m[1];
+		let id = get_attr(raw, 'ChannelID') || '';
+		let name = trim(get_attr(raw, 'ChannelName') || '');
+		let no = get_attr(raw, 'UserChannelID') || '';
+		let target = convert_igmp_url(get_attr(raw, 'ChannelURL') || '');
+		if (!length(id) || !length(target))
+			continue;
+		let mixno = info_map[id];
+		if (mixno == null)
+			mixno = '';
+		if (!length(name))
+			name = '频道 ' + (length(no) ? no : id);
+		push(out, {
+			id: id,
+			name: name,
+			no: (length(no) && match(no, /^[0-9]+$/)) ? +no : 0,
+			target: target,
+			mixno: '' + mixno
+		});
+	}
+	return out;
+}
+
+function fetch_portal(cfg) {
+	let auth_base = 'http://' + cfg.auth_host;
+	let login_url = auth_base + '/auth?UserID=' + urlencode(cfg.userid) + '&Action=Login&Mode=MENU';
+	let r = http_request({
+		method: 'GET', url: login_url, iface: cfg.iface, cookie_jar: true
+	});
+	if (r.code != 200)
+		die(sprintf('Portal /auth HTTP %d', r.code));
+	let am = match(r.body, /CTCGetAuthInfo\s*\(\s*'([^']+)'\s*\)/);
+	if (!am || !length(am[1]))
+		die('Portal /auth 未返回 CTCGetAuthInfo（请检查账号/认证服务器地址）');
+	let authinfo = html_unescape(am[1]);
+	let authenticator = build_authenticator(cfg, authinfo);
+	r = http_request({
+		method: 'POST', url: auth_base + '/uploadAuthInfo', iface: cfg.iface,
+		cookie_jar: true, headers: [ 'Referer: ' + login_url ],
+		form: [
+			[ 'UserID', cfg.userid ],
+			[ 'Authenticator', authenticator ],
+			[ 'AccessMethod', 'dhcp' ],
+			[ 'AccessUserName', cfg.userid ]
+		]
+	});
+	if (r.code != 200)
+		die(sprintf('Portal /uploadAuthInfo HTTP %d', r.code));
+	let usertoken = js_config_value(r.body, 'UserToken');
+	let epg_domain = js_config_value(r.body, 'EPGDomain');
+	let usergroup = js_config_value(r.body, 'UserGroupNMB');
+	if (!length(usertoken))
+		die('Portal 认证失败（未返回 UserToken，请检查业务账号/密码/STBID）');
+
+	// Service list: gives the EPG index.jsp entry URL.
+	r = http_request({
+		method: 'GET', url: auth_base + '/getServiceList', iface: cfg.iface,
+		cookie_jar: true, headers: [ 'Referer: ' + auth_base + '/uploadAuthInfo' ]
+	});
+	let service_url = '';
+	if (r.code == 200) {
+		let lm = match(r.body, /location\s*=\s*['"]([^'"]+)['"]/);
+		if (lm && length(lm[1]))
+			service_url = html_unescape(lm[1]);
+	}
+	if (!length(service_url)) {
+		if (!length(epg_domain))
+			die('Portal 未返回 EPG 地址（getServiceList/EPGDomain 均为空）');
+		let sep = (index(epg_domain, '?') >= 0) ? '&' : '?';
+		service_url = epg_domain + sep + 'UserGroupNMB=' + urlencode(usergroup) +
+			'&EPGGroupNMB=&UserToken=' + urlencode(usertoken) +
+			'&UserID=' + urlencode(cfg.userid) + '&STBID=' + urlencode(cfg.stbid);
+	}
+	if (!match(service_url, /^https?:\/\//))
+		service_url = url_join(epg_domain || auth_base, service_url);
+	r = http_request({
+		method: 'GET', url: service_url, iface: cfg.iface, cookie_jar: true
+	});
+	if (r.code != 200)
+		die(sprintf('EPG index HTTP %d', r.code));
+
+	// EAS load-balance page: top.document.location = 'http://<epg-ip>:33200/...index.jsp?loadbalanced=1...'
+	let bm = match(r.body, /(top\.)?document\.location\s*=\s*['"]([^'"]*index\.jsp[^'"]*)['"]/);
+	if (bm && length(bm[2])) {
+		let lb_url = url_join(r.url, html_unescape(bm[2]));
+		r = http_request({
+			method: 'GET', url: lb_url, iface: cfg.iface, cookie_jar: true,
+			headers: [ 'Referer: ' + r.url ]
+		});
+		if (r.code != 200)
+			die(sprintf('EPG 负载均衡入口 HTTP %d', r.code));
+	}
+
+	let portal_base = origin_of(r.url);
+	if (!length(portal_base))
+		die('无法解析 EPG 服务地址');
+	let sid = parse_header_value(r.headers, 'x-frame-sessionid');
+	let frame_headers = [ 'X-Frame-UserToken: ' + usertoken ];
+	if (length(sid))
+		push(frame_headers, 'X-Frame-SessionID: ' + sid);
+
+	// Portal auth form (funcportalauth.jsp) embedded in the load-balanced index page.
+	let forms = parse_forms(r.body, r.url);
+	let pa = null;
+	for (let x in forms) {
+		if (index(x.action, 'funcportalauth') >= 0) {
+			pa = x;
+			break;
+		}
+	}
+	if (pa != null) {
+		let pm = (pa.method == 'post') ? 'POST' : 'GET';
+		let pr = http_request({
+			method: pm, url: pa.action, form: pa.fields, iface: cfg.iface,
+			cookie_jar: true, headers: frame_headers
+		});
+		if (pr.code != 200)
+			die(sprintf('funcportalauth HTTP %d', pr.code));
+	}
+
+	// frameset_judger.jsp is required as Referer for frameset_builder.jsp.
+	let judger_url = portal_base + '/iptvepg/function/frameset_judger.jsp';
+	let jr = http_request({
+		method: 'GET', url: judger_url, iface: cfg.iface, cookie_jar: true,
+		headers: frame_headers
+	});
+	if (jr.code != 200)
+		die(sprintf('frameset_judger HTTP %d', jr.code));
+
+	let builder_headers = [];
+	for (let h in frame_headers)
+		push(builder_headers, h);
+	push(builder_headers, 'Referer: ' + judger_url);
+	let fr = http_request({
+		method: 'POST', url: portal_base + '/iptvepg/function/frameset_builder.jsp',
+		iface: cfg.iface, cookie_jar: true, headers: builder_headers,
+		form: [
+			[ 'MAIN_WIN_SRC', '/iptvepg/frame224/../frame310/first_channel_play.jsp?tempno=777' ],
+			[ 'NEED_UPDATE_STB', '1' ],
+			[ 'BUILD_ACTION', 'FRAMESET_BUILDER' ],
+			[ 'hdmistatus', '' ]
+		]
+	});
+	if (fr.code != 200)
+		die(sprintf('frameset_builder HTTP %d', fr.code));
+	let channels = parse_portal_channels(fr.body);
+	if (length(channels) == 0)
+		die('Portal 频道表为空（frameset_builder 未返回 Channel 配置）');
+	return {
+		channels: channels,
+		portal_base: portal_base,
+		auth_host: cfg.auth_host,
+		frame_headers: frame_headers,
+		usertoken: usertoken,
+		sid: sid
+	};
+}
+
+function parse_epg_time(s) {
+	let m = match(trim(s || ''), /^([0-9]{4})\.([0-9]{2})\.([0-9]{2})\s+([0-9]{2}):([0-9]{2}):([0-9]{2})$/);
+	if (!m)
+		return '';
+	return m[1] + m[2] + m[3] + m[4] + m[5] + m[6] + ' +0800';
+}
+
+function fetch_epg(cfg, channels, portal_base, frame_headers, days) {
+	let seen = {};
+	let have = {};
+	let progs = [];
+	let count = 0;
+	for (let ch in channels) {
+		if (!length(ch.mixno))
+			continue;
+		let got = 0;
+		for (let d = 0; d < days; d++) {
+			let rec = 'userId%3D' + urlencode(cfg.userid) + '%26channelId%3D' +
+				urlencode(ch.mixno) + '%26num%3D6';
+			let url = portal_base + '/iptvepg/frame1194/CHANNEL_PLAYER_UTILS/datas/prevue_list.jsp' +
+				'?channelcode=' + urlencode(ch.id) +
+				'&framecode=frame1194&versiondir=CHANNEL_PLAYER_UTILS' +
+				'&dateindex=' + d + '&stbtype=hd&recommpara=' + rec + '&debug=&ajax=1';
+			let r = http_request({
+				method: 'GET', url: url, iface: cfg.iface, cookie_jar: true,
+				headers: frame_headers
+			});
+			if (r.code != 200)
+				continue;
+			let data = null;
+			try {
+				// prevue_list.jsp is served as text/plain;charset=GBK.
+				data = json(trim(gbk_to_utf8(r.body)));
+			} catch (e) {
+				data = null;
+			}
+			if (data == null || type(data) != 'object' || type(data.channelPrevue) != 'array')
+				continue;
+			for (let p in data.channelPrevue) {
+				let title = trim(p.prevuename || '');
+				let st = parse_epg_time(p.begintime);
+				let en = parse_epg_time(p.endtime);
+				if (!length(title) || !length(st) || !length(en))
+					continue;
+				let key = ch.id + '|' + (p.prevuecode || (st + '|' + en));
+				if (seen[key])
+					continue;
+				seen[key] = 1;
+				push(progs, '<programme start="' + st + '" stop="' + en + '" channel="' + xml_escape(ch.id) + '">\n' +
+					'<title lang="zh">' + xml_escape(title) + '</title>\n' +
+					'</programme>');
+				got++;
+				count++;
+			}
+		}
+		if (got > 0)
+			have[ch.id] = 1;
+	}
+	if (count == 0)
+		die('官方 EPG 未返回任何节目');
+	let lines = [ '<?xml version="1.0" encoding="UTF-8"?>',
+		'<tv generator-info-name="zte-iptv-epg-jiangsu">' ];
+	for (let ch in channels) {
+		push(lines, '<channel id="' + xml_escape(ch.id) + '"><display-name lang="zh">' +
+			xml_escape(ch.name) + '</display-name></channel>');
+	}
+	for (let l in progs)
+		push(lines, l);
+	push(lines, '</tv>');
+	writefile(EPG_PATH + '.tmp', join('\n', lines) + '\n');
+	rename(EPG_PATH + '.tmp', EPG_PATH);
+	return { program_count: count, channel_count: length(have) };
+}
+
+function get_router_ip() {
+	let c = cursor();
+	let v = c.get('network', 'lan', 'ipaddr') || '192.168.1.1';
+	if (type(v) == 'array')
+		v = v[0] || '192.168.1.1';
+	return split('' + v, '/')[0] || '192.168.1.1';
+}
+
+function get_msd_port() {
+	let c = cursor();
+	let p = c.get('zte_msd', 'main', 'port');
+	p = (p != null && match('' + p, /^[0-9]+$/)) ? +p : 4022;
+	return p;
+}
+
+function write_status(st) {
+	writefile(STATUS_PATH + '.tmp', sprintf('%J', st));
+	rename(STATUS_PATH + '.tmp', STATUS_PATH);
+}
+
+function old_status() {
+	let old = {};
+	let raw = readfile(STATUS_PATH);
+	if (raw) {
+		try {
+			let j = json(raw);
+			if (type(j) == 'object')
+				old = j;
+		} catch (e) {}
+	}
+	return old;
+}
+
+function set_error(msg) {
+	let old = old_status();
+	let now = time();
+	let st = {
+		ok: false,
+		last_attempt: now,
+		last_success: old.last_success || 0,
+		last_error: '' + msg,
+		channel_count: old.channel_count || 0,
+		m3u_path: M3U_PATH,
+		m3u_url: 'http://' + get_router_ip() + ':' + get_msd_port() + '/playlist.m3u',
+		epg_host: old.epg_host || '',
+		epg_url: old.epg_url || '',
+		epg_count: old.epg_count || 0,
+		epg_program_count: old.epg_program_count || 0,
+		last_epg_success: old.last_epg_success || 0,
+		last_epg_error: old.last_epg_error || ''
+	};
+	write_status(st);
+	return 1;
+}
+
+function write_m3u(channels, router_ip, port, epg_url) {
+	let lines = [];
+	if (length(epg_url))
+		push(lines, '#EXTM3U x-tvg-url="' + epg_url + '"');
+	else
+		push(lines, '#EXTM3U');
+	let count = 0;
+	for (let ch in channels) {
+		let name = replace(ch.name || '', /[\r\n]+/g, ' ');
+		name = replace(name, /"/g, "'");
+		name = trim(name);
+		if (!length(name))
+			name = '频道';
+		let id = replace('' + (ch.id || ''), /"/g, "'");
+		let no = (ch.no && ch.no > 0) ? ch.no : (count + 1);
+		push(lines, '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name +
+			'" group-title="IPTV",' + name);
+		push(lines, 'http://' + router_ip + ':' + port + '/rtp/' + ch.target);
+		count++;
+	}
+	if (count == 0)
+		die('没有可用的组播频道地址');
+	writefile(M3U_PATH + '.tmp', join('\n', lines) + '\n');
+	rename(M3U_PATH + '.tmp', M3U_PATH);
+	return count;
+}
+
+function cmd_fetch() {
+	if (stat(WORKDIR) == null)
+		mkdir(WORKDIR, 0755);
+	let c = cursor();
+	let s = c.get_all('zte_msd', 'main') || {};
+	let cfg = {
+		userid: trim('' + (s.playlist_userid ?? '')),
+		password: trim('' + (s.playlist_password ?? '')),
+		stbid: trim('' + (s.playlist_stbid ?? s.playlist_sn ?? '')),
+		mac: normalize_mac(trim('' + (s.playlist_mac ?? ''))),
+		auth_host: trim('' + (s.playlist_auth_host ?? DEFAULT_AUTH_HOST)),
+		iface_override: trim('' + (s.playlist_itv_iface ?? '')),
+		epg_enabled: ('' + (s.playlist_epg_enabled ?? '1')) != '0',
+		epg_days: +((s.playlist_epg_days ?? 3)),
+		epg_interval: +((s.playlist_epg_interval ?? 21600))
+	};
+	if (!length(cfg.auth_host))
+		cfg.auth_host = DEFAULT_AUTH_HOST;
+	cfg.auth_host = replace(cfg.auth_host, /^https?:\/\//, '');
+	cfg.auth_host = replace(cfg.auth_host, /\/+$/, '');
+	if (!length(cfg.epg_days) || cfg.epg_days < 1 || cfg.epg_days > 9)
+		cfg.epg_days = 3;
+	if (!(cfg.epg_interval > 0))
+		cfg.epg_interval = 21600;
+	try {
+		if (!length(cfg.userid) || !length(cfg.password) || !length(cfg.stbid) || !length(cfg.mac))
+			die('缺少江苏电信 IPTV 配置（需 playlist_userid / playlist_password / playlist_stbid(或 playlist_sn) / playlist_mac）');
+		if (!match(cfg.mac, /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/))
+			die('机顶盒 MAC 格式无效（需 12 位十六进制）');
+		let itv = resolve_itv(cfg.iface_override);
+		if (itv == null)
+			die('未发现已获取地址的 ITV 内网接口（请启用 zte_iptv_wan 旁路拨号 / bridge_router_ipoe 或 ipoe_route）');
+		cfg.iface = itv.iface;
+		cfg.itv_ip = itv.ip;
+		let portal = fetch_portal(cfg);
+		let router_ip = get_router_ip();
+		let port = get_msd_port();
+		let now = time();
+		let old = old_status();
+		let epg_url = cfg.epg_enabled ? ('http://' + router_ip + '/epg_jiangsu.xml') : '';
+		let count = write_m3u(portal.channels, router_ip, port, epg_url);
+		let st = {
+			ok: true,
+			last_attempt: now,
+			last_success: now,
+			last_error: '',
+			channel_count: count,
+			raw_channel_count: length(portal.channels),
+			m3u_path: M3U_PATH,
+			m3u_url: 'http://' + router_ip + ':' + port + '/playlist.m3u',
+			epg_host: portal.auth_host,
+			epg_enabled: cfg.epg_enabled,
+			epg_url: epg_url,
+			epg_count: old.epg_count || 0,
+			epg_program_count: old.epg_program_count || 0,
+			last_epg_success: old.last_epg_success || 0,
+			last_epg_error: old.last_epg_error || '',
+			prev_success: old.last_success || 0
+		};
+		if (cfg.epg_enabled) {
+			let due = (old.last_epg_success == null || !(old.last_epg_success > 0) ||
+				(now - old.last_epg_success) >= cfg.epg_interval || stat(EPG_PATH) == null);
+			if (due) {
+				try {
+					let ep = fetch_epg(cfg, portal.channels, portal.portal_base,
+						portal.frame_headers, cfg.epg_days);
+					st.last_epg_success = now;
+					st.epg_count = ep.channel_count;
+					st.epg_program_count = ep.program_count;
+					st.last_epg_error = '';
+				} catch (e2) {
+					let emsg = (type(e2) == 'string') ? e2 : ('' + e2);
+					st.last_epg_error = emsg;
+					if (stat(EPG_PATH) == null) {
+						st.epg_count = 0;
+						st.epg_program_count = 0;
+					}
+				}
+			}
+		} else {
+			st.last_epg_error = '';
+		}
+		write_status(st);
+		unlink(TMP_JAR);
+		unlink(TMP_BODY);
+		unlink(TMP_HDR);
+		print(sprintf('%d channels, %s%s\n', count, st.m3u_url,
+			(length(st.last_epg_error) ? ', epg error: ' + st.last_epg_error : '')));
+		return 0;
+	} catch (e) {
+		unlink(TMP_JAR);
+		unlink(TMP_BODY);
+		unlink(TMP_HDR);
+		let msg = (type(e) == 'string') ? e : ('' + e);
+		return set_error(msg);
+	}
+}
+
+function cmd_status() {
+	let raw = readfile(STATUS_PATH);
+	if (raw && length(trim(raw))) {
+		print(raw);
+		if (!match(raw, /\n$/))
+			print('\n');
+		return 0;
+	}
+	print('{"ok":false,"channel_count":0,"last_error":"尚未拉取","m3u_url":"http://' + get_router_ip() + ':' + get_msd_port() + '/playlist.m3u"}\n');
+	return 0;
+}
+
+function cmd_error() {
+	let old = old_status();
+	print(old.last_error || '');
+	return 0;
+}
+
+let cmd = (length(ARGV) > 0) ? ARGV[0] : 'fetch';
+if (cmd == 'fetch')
+	exit(cmd_fetch());
+else if (cmd == 'status')
+	exit(cmd_status());
+else if (cmd == 'last-error')
+	exit(cmd_error());
+else if (cmd == 'set-error')
+	exit(set_error((length(ARGV) > 1) ? ARGV[1] : '播放列表拉取失败'));
+else {
+	print('Usage: zte-iptv-playlist.uc {fetch|status|last-error|set-error <msg>}\n');
+	exit(2);
+}

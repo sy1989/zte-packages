@@ -11,6 +11,7 @@ ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按
 | `luci-app-easycwmp/` | `luci-app-easycwmp` | LuCI 页面「服务 → EasyCwmp (TR-069)」：ACS 地址/账号、周期上报、设备信息、服务状态与启停；依赖 `easycwmp`。 |
 | `libmicroxml/` | `libmicroxml` | easycwmp 依赖的小型 XML 库（pivasoftware/microxml，锁 2015-03-18 commit）。官方 `libmicroxml.tar.gz` feed 已下线，本包从 GitHub 定点拉取补上。 |
 | `luci-app-zte-tr069/` | `luci-app-zte-tr069` | TR069 专用管理通道（进程级隔离）：建 VLAN 子接口 + 独立路由表，`ip rule uidrange` 把 easycwmpd 的全部流量锁进 VLAN；ACS 域名用 TR069 DNS 解析成 IP 后写回，零 DNS 查询、不碰 dnsmasq。内置含原厂默认账号密码的运营商/省份预设表。LuCI「网络 → TR069 管理通道」。 |
+| `zte-iptv-epg-jiangsu/` | `zte-iptv-epg-jiangsu` | 江苏电信 IPTV 扩展：复用路由器现有的 ITV IPoE 会话（`br-iptv` / `pon.<vlan>`），在路由器上复现机顶盒 Portal 认证链（`CTCGetAuthInfo` + 3DES → `/uploadAuthInfo` → `getServiceList` → `frameset_builder` → `prevue_list`），生成官方频道 `playlist.m3u` 与 XMLTV 节目单（内置 GBK→UTF-8 解码），供 `zte-iptv-msd` 的 4022 端口分发及 mpegts.js 网页播放。与上海市 `zte-iptv-epg-shanghai` 互斥（`CONFLICTS`）。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 >
@@ -57,7 +58,7 @@ luci-app-openconnect/
     └── usr/share/{luci/menu.d,rpcd/acl.d}/luci-app-openconnect.json
 ```
 
-七个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
+八个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
 
 `easycwmp/` 结构（基于官方 `easycwmp-openwrt-1.8.6-1.tar.gz`）：
 ```
@@ -326,6 +327,59 @@ NPU 被其他用途占用时驱动返回 `EBUSY`（inflight 满 / slot 用尽 / 
 
 另外，`SUBMIT_BATCH` 成功后会校验 `sb.done == count`。驱动只在整体成功时
 写 `done`，若出现部分完成，未处理项的 `status` 还是旧值，不能当成功。
+
+## 江苏电信 IPTV（zte-iptv-epg-jiangsu）
+
+参照上海电信 `zte-iptv-epg-shanghai` 的做法，把江苏电信（实测盐城）ITV 机顶盒的 Portal 认证与 EPG 搬到路由器上，输出与 `zte-iptv-msd` 对接的播放列表和节目单：
+
+```
+zte-iptv-epg-jiangsu/
+├── Makefile                             # CONFLICTS:=zte-iptv-epg-shanghai；装脚本、ucode、播放器、GBK 表
+└── files/
+    ├── zte-iptv-playlist                # 守护/刷新/清理脚本（flock；refresh|daemon|cleanup|status|last-error）
+    ├── zte-iptv-playlist.uc             # Portal 认证 + 频道表 + EPG（curl + openssl-util，无 Python）
+    ├── 90-zte-iptv-epg-jiangsu          # uci-defaults：设置默认认证服务器与 EPG 选项
+    ├── gbk2uni.bin                      # GBK→Unicode 表（47.9 KB，musl iconv 没有 GBK）
+    ├── player.html / mpegts.min.js / mpegts.LICENSE
+```
+
+**它是「透传」而不自己拨号。** 这里说的 IPTV 透传是指：路由器不参与 IPTV 业务本身——光猫把 ITV VLAN（如 `pon.43`，组播 VLAN 40）透传给机顶盒（`lan2`），由机顶盒用自己的 MAC 发 IPoE、拿地址和组播权限，路由器只做二层桥接或由 `zte_iptv_wan` 旁路拿到 ITV 内网地址。本包只使用已存在的 ITV IPoE 内网地址（`--interface` 指定 `br-iptv` / `pon.<vlan>`）去访问 Portal，**不会**建立第二个 IPoE 会话，也不改动默认路由（主表默认路由仍走普通 WAN；ITV 侧由 `ip rule` + 独立路由表分流）。这与 `ipoe_route`（路由+NAT）、`omcproxy`、MSD 组播转单播、`bridge_router_ipoe=1` 等模式是不同层面的方案。
+
+Portal 认证链（`zte-iptv-playlist.uc`）：
+
+1. `GET http://itv.jsinfo.net:8298/auth?UserID=<账号>&Action=Login&Mode=MENU` 取 `CTCGetAuthInfo(...)`；
+2. `Authenticator` = `3DES-EDE-ECB( RAND$AuthInfo$UserID$STBID$ITV_IP$MAC$$CTC )`（key = 密码右补 `0` 到 24 字节，输出大写 hex）；
+3. `POST /uploadAuthInfo`（`AccessMethod=dhcp`）拿 `UserToken` / `EPGDomain` / `UserGroupNMB`；
+4. `getServiceList` → EPG `index.jsp` → 负载均衡页（下发 `JSESSIONID` + `X-Frame-SessionID`）→ `funcportalauth.jsp` → `frameset_judger.jsp` → `frameset_builder.jsp`，解析 212 个频道（`ChannelID` / `ChannelName` / `ChannelURL=igmp://...` / `mixNo`）；
+5. `prevue_list.jsp?channelcode=<ChannelID>&dateindex=<0..8>` 拉节目单，响应是 **GBK**，用内置 `gbk2uni.bin` 解码后写 XMLTV `<tv>`（每频道 0..8 天对应今天倒数到 8 天前，`dateindex` 0 为今天）。
+
+M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播地址:端口>`，由 `zte-iptv-msd` 4022 转为 HTTP 流；EPG 写到 `/var/run/zte-iptv-msd/epg_jiangsu.xml`，`/www/epg_jiangsu.xml` 软链向它，M3U 头 `x-tvg-url` 指向该地址。守护进程只在 `zte_msd.main.playlist_enabled=1` 时被 `/etc/init.d/zte-iptv-msd` 拉起，EPG 只在从未成功、距上次成功超过 `playlist_epg_interval` 秒或文件丢失时重拉（1 天节目约 1.5 分钟；通道表本身约 2 秒）。
+
+配置（`/etc/config/zte_msd` 的 `main` 段；也可在 LuCI「播放列表获取」页填写）：
+
+| 选项 | 说明 |
+|---|---|
+| `playlist_userid` | IPTV 业务账号（UserID） |
+| `playlist_password` | 业务密码（用于 3DES 生成 Authenticator） |
+| `playlist_stbid`（或 `playlist_sn`） | 机顶盒 STBID / 序列号 |
+| `playlist_mac` | 机顶盒 MAC（冒号分隔 12 位十六进制） |
+| `playlist_auth_host` | 认证服务器，默认 `itv.jsinfo.net:8298`（uci-defaults 会把上海默认 `222.68.208.73:7001` 改写为它） |
+| `playlist_itv_iface` | 可选，手动指定 ITV 接口；默认按 `network.zte_iptv_wan.device` → `br-iptv` → `pon.<vlan_id>` 探测有 IPv4 地址的接口 |
+| `playlist_enabled` | 1 = 启用拉取守护 |
+| `playlist_interval` | 频道表刷新间隔秒（0 = 仅手动，最小 60） |
+| `playlist_epg_enabled` | 1 = 同时生成节目单（默认 1） |
+| `playlist_epg_days` | 节目单天数 1..9（默认 3） |
+| `playlist_epg_interval` | 节目单刷新间隔秒（默认 21600 = 6 小时） |
+
+前提：已有可用的 ITV IPoE 会话（`zte_iptv_wan` 在 `br-iptv`/`pon.<vlan>` 上拿到 `10.x` 内网地址）。手动验证：
+
+```sh
+/usr/libexec/zte-iptv-playlist refresh
+/usr/libexec/zte-iptv-playlist status
+head -3 /var/run/zte-iptv-msd/playlist.m3u
+```
+
+`playlist.status.json` 里有 `channel_count`、`epg_count`、`epg_program_count`、`last_error`、`last_epg_error` 等字段，LuCI 页直接显示。本包与 `zte-iptv-epg-shanghai` 不能同时安装。
 
 ## 补丁做了什么
 
