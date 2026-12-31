@@ -86,7 +86,7 @@ int zxsec_rl_set_key13(struct zxsec_rl *rl, int dir,
 void zxsec_rl_set_seq(struct zxsec_rl *rl, int dir, uint64_t seq);
 
 /*
- * 批量加密：n（≤16）个明文 → 连续输出缓冲里的 n 条 TLS/DTLS 记录。
+ * 批量加密：n（≤ ZXREC_MAX_BATCH=64）个明文 → 连续输出缓冲里的 n 条 TLS/DTLS 记录。
  * is_dtls=1 时同时填充 dgram_out[i]（每条记录一个独立数据报，
  * 供 sendmmsg 使用），记录头带 epoch/seq。
  * 返回 0 成功；*outlen 为总输出长度。

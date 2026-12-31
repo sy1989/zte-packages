@@ -53,12 +53,13 @@ define Package/openconnect/description
 
 	* OpenSSL + ZXSEC: the DTLS data path is taken over by a
 	  self-managed record layer that submits records to
-	  /dev/zx279133-sec in batches (SUBMIT_BATCH, up to 16 records per
-	  ioctl) while keeping the wire format unchanged. The CSTP/TCP
-	  channel uses the same record layer once TLS1.2 or TLS1.3 with
-	  AES-GCM is negotiated (TLS1.3: nonce = static_iv XOR seq, AAD =
-	  5-byte record header, inner content type after decrypt). Needs
-	  the ZXSEC-enabled libssl from this feed; falls back to plain
+	  /dev/zx279133-sec in batches (SUBMIT_BATCH, up to 64 records per
+	  ioctl, actual batch size driven by socket backlog) while keeping
+	  the wire format unchanged. The CSTP/TCP channel uses the same
+	  record layer once TLS1.2 or TLS1.3 with AES-GCM is negotiated
+	  (TLS1.3: nonce = static_iv XOR seq, AAD = 5-byte record header,
+	  inner content type after decrypt). Needs the ZXSEC-enabled libssl
+	  from the snapshot/openssl-backend branch; falls back to plain
 	  OpenSSL at run time (ZXSEC_DISABLE=1) or when the key hook is
 	  missing. DTLS stays DTLS1.2 (ocserv/openconnect do not negotiate
 	  DTLS1.3).

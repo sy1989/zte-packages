@@ -4,7 +4,7 @@ ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按
 
 | 目录 | 包 | 说明 |
 |---|---|---|
-| `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（≤16 条/次，可配到 64），线上格式不变。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
+| `openconnect/` | `openconnect` | OpenConnect 9.12，DTLS 与 CSTP(TCP) 数据面可选由自管记录层接管，通过 `/dev/zx279133-sec` 的 `SUBMIT_BATCH` 批量加解密（上限 64 条/次，实际每批 n 由 socket 积压量决定），线上格式不变。多线程数据面（tun 写线程 + DTLS TX/RX 线程、4 核默认绑核与 IRQ 跟随）。CSTP 同时支持 TLS1.2 与 TLS1.3（AES-GCM），DTLS 走 DTLS1.2。 |
 | `gnutls/` | `libgnutls` | GnuTLS 3.8.10，带 `_gnutls_set_keys()`（TLS1.2/DTLS1.2）与 `_tls13_set_keys()`（TLS1.3）两个密钥钩子和记录序号导出补丁；openconnect 的 GnuTLS 后端靠它把 DTLS/CSTP 记录交给 ZXSEC。 |
 | `luci-app-openconnect/` | `luci-app-openconnect` | 可选 UI。提供状态页（连接状态、ZXSEC 硬件遥测、日志）和 `luci.openconnect` 这个 rpcd 后端（status / logs / action / 证书读写），以及每接口多服务器切换与端口/用户组等附加属性（存 `/etc/config/openconnect-ui`，安装后不自动创建接口，用法见该目录 `README.md`）。**netifd 协议配置界面来自官方 `luci-proto-openconnect`**，本包不再自带 `protocol/openconnect.js`——两者曾各带一份同名文件，apk 不允许两个包拥有同一路径，安装直接失败。 |
 | `easycwmp/` | `easycwmp` | TR-069 (CWMP) 客户端 1.8.6，默认 TR-098 数据模型、Connection Request 默认端口 58000（对齐中兴原厂）；源码从官方 tarball 下载。init 脚本经 `files/` 覆盖，让 easycwmpd 以专用 UID 3000 运行，供进程级网络隔离。 |
@@ -141,18 +141,17 @@ sh /path/to/zte-packages/setup-feed.sh /path/to/zte-packages
 脚本做三件事，可重复执行（幂等）：
 
 1. 在 `feeds.conf` **顶部**写 `src-link zte <仓库路径>`（已存在则改写，不重复追加）。
-2. 清掉已装的 `openconnect` / `gnutls` / `easycwmp` 符号链接——这步很关键：`scripts/feeds` 的
-   `install_src()` 见到包已安装（`installed` 标志）会**直接跳过**，不解掉旧链就会
-   继续使用官方 feed 的包。
-3. `./scripts/feeds update zte` + `./scripts/feeds install -p zte openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069`，
-   用 `-p zte` 强制从本仓库选包（官方 `packages` feed 里也有同名的
-3. `./scripts/feeds update zte` + `./scripts/feeds install -p zte openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069`，
-   用 `-p zte` 强制从本仓库选包（官方 `packages` feed 里也有同名的 openconnect / gnutls / easycwmp，不指定就会抢先被选中）。
+2. 清掉已装的 `openconnect` / `libgnutls` / `easycwmp` / `luci-app-easycwmp` / `libmicroxml` / `luci-app-zte-tr069` 符号链接及过时的 `tmp/info/.packageinfo-*` 元数据——这步很关键：`scripts/feeds` 的 `install_src()` 见到包已安装（`installed` 标志）会**直接跳过**，不解掉旧链就会继续使用官方 feed 的包。
+3. `./scripts/feeds update zte` 后逐条 `./scripts/feeds install -p zte <包名>` 安装上述 6 个包，用 `-p zte` 强制从本仓库选包（官方 `packages` feed 里也有同名的 openconnect / gnutls / easycwmp，不指定就会抢先被选中）。
 
 脚本末尾会打印 PASS/FAIL：验证 `package/feeds/zte/` 下的链接确实指向本仓库、
-没有官方同名链接残留、各包的版本钉死、关键补丁都在、默认后端是 GnuTLS。
+没有官方同名链接残留、各包的版本钉死、关键补丁都在、默认后端是 GnuTLS，
+并附带一段非阻断 Advisory（UAPI 头与 ZWRT 比对、设备在线时的 `zx-sec-ctl` KAT、
+OpenSSL 后端未带 key hook 的提示）。
 **有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
-**有任何 FAIL 就不要继续编译**，按提示检查 `feeds.conf` 和链接指向。
+
+可选的 UI 包 `luci-app-openconnect` 不在这 6 个默认安装项里，需要时单独执行
+`./scripts/feeds install -p zte luci-app-openconnect`（依赖官方 `luci-proto-openconnect`）。
 
 ### 2. 手动接入（等价步骤）
 
@@ -170,6 +169,8 @@ rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnut
 ./scripts/feeds install -p zte luci-app-easycwmp
 ./scripts/feeds install -p zte libmicroxml
 ./scripts/feeds install -p zte luci-app-zte-tr069
+# 可选 UI：
+./scripts/feeds install -p zte luci-app-openconnect
 ```
 
 注意不能用 `./scripts/feeds install -a` 之后再来装我们的——那样官方同名包已安装，
@@ -253,8 +254,9 @@ ZXSEC: DTLS batch record layer ENABLED (AES-128-GCM)
 
 `openconnect/src/zx279133_sec.h` 是从 ZWRT 的
 `package/zte/zx-sec-ctl/src/zx279133_sec.h` **原样复制**的正式 UAPI 头；
-`openconnect/src/zxsec_uapi.h` 现在只是把历史名称映射到正式名称的兼容 shim，
-不再自己定义 ioctl 号或结构体布局。
+`openconnect/src/zxsec_uapi.h` 是把历史名称映射到正式名称的兼容 shim，
+只补 `zx-sec-ctl` 头漏掉的 `SUBMIT_ONE`（0x06）、`QUERY_CAPS`（0x07，老内核
+返回 `-ENOTTY` 的回退定义）与 `ARENA_OPS` 标志，不重新定义结构体布局。
 
 `setup-feed.sh` 末尾会做一次 **非阻断** 比对：SDK 里有 ZWRT 源码时若两份头
 不一致会打印 `WARN`（不改变原有 PASS/FAIL 结果）；设备上若存在
@@ -264,15 +266,19 @@ ZXSEC: DTLS batch record layer ENABLED (AES-128-GCM)
 ### 6. ARENA_OPS（免拷贝提交）
 
 批量提交默认使用 ZWRT 内核的 `ZX_SEC_BATCH_F_ARENA_OPS`：**ops 数组直接放在
-mmap 的 WC arena 尾部**，ioctl 传 arena 内字节偏移，省掉每次
-`copy_from_user` + `copy_to_user`（16 × 64B × 2 ≈ 2 KiB/批）。
-不改变 batch 上限（仍为 16）、槽数或 arena 大小，NPU 侧资源占用与普通路径完全相同。
+mmap 的 arena 尾部**，ioctl 传 arena 内字节偏移，省掉每次
+`copy_from_user` + `copy_to_user`（64 × 64B × 2 ≈ 8 KiB/批）。
+不改变 batch 上限（仍为 64）、槽数或 arena 大小，NPU 侧资源占用与普通路径完全相同。
+新版 ZWRT 258 的 `cached_arena` 默认 Y，内核在提交前按 payload 区间
+`dma_sync_single_for_device`、完成后 `dma_sync_single_for_cpu`，并用
+`memcpy(kops, arena_desc)` 从 CPU 映射读 ops，因此 ARENA_OPS 与 cached arena 兼容；
+老内核退回 `dma_alloc_wc` 的 WC 映射，同样可用。
 
-布局：ops 贴 arena 末 1 KiB，与它重叠的那一个数据槽把 payload 上限让出这部分
-（`cap`，实测 `65280 → 64368`），其余槽不受影响。这样即使 arena 被 16 个槽占满
-（设备的 1 MiB / 64 KiB / 16 槽）也能启用——旧布局要求 `arena ≥ 数据区 + ops`
-额外空间，在这类设备上会退化成 `ops_off=0`。真实 MTU 1500 远小于 cap，无实际影响；
-ARENA_OPS 回退后该槽自动恢复满 payload。
+布局：ops 数组为 4 KiB（64 × `sizeof(struct zx_sec_op)`），贴 arena 末 4 KiB，
+与它重叠的那一个数据槽把 payload 上限让出这部分。1 MiB arena / 64 槽 /
+16 KiB 槽步长下，`cap` 为 `12144`（其余槽 `max_data=16240`），只有一批真有
+64 条记录时才会用到第 63 槽；MTU 1500 远小于 cap，无实际影响。
+ARENA_OPS 回退后该槽自动恢复 `max_data`。
 
 - 若内核/固件不认该 flag（ioctl 返回 `EINVAL`/`EFAULT`），自动回退到普通用户
   指针路径，只回退一次，功能不受影响。
@@ -280,14 +286,28 @@ ARENA_OPS 回退后该槽自动恢复满 payload。
   表示已启用，`ops_off=0` 表示走普通路径；`cap=` 是该槽收紧后的 payload 上限。
 - `ZXREC_SUBMIT_ONE=1` 的逐条模式与该 flag 互斥，自动走普通路径。
 
-### 7. 收包批量与栈占用
+### 7. 收包批量、多线程与栈占用
 
-- DTLS `recvmmsg` 一次收 16 个数据报（原为 6），与 16 条批量上限匹配；
-  一批展开超过 16 条记录时，未解完的数据报留到下一轮，不会丢包。
+- DTLS `recvmmsg` 单次数据报数按 arena 槽数 / 2 自动放大，上限 32
+  （`ZX_RX_DGRAM` 可手动下调，默认起点 16；槽数不足 `2 × 16` 时退回普通
+  `rxbuf` 拷贝路径）。一批展开超过批上限时，未解完的数据报留到下一轮，不会丢包。
+- 重负载攒批：连续密集到达时，RX 最多再等 `ZX_RX_COALESCE_US`（默认 150 µs，
+  0 关闭）把后续数据报并进同一批；DTLS TX 最多等 `ZX_TX_COALESCE_US`（默认
+  150 µs）把稀疏上行 ACK 并入同一批，批内多条小记录进一步合并进单个 UDP
+  数据报（RFC 6347 允许，`ZX_TX_DGRAM_MERGE=0` 可关），把逐 ACK 的
+  `sendmmsg`/skb 开销压到一次发送。空闲/低负载不等待，不增加交互延迟。
+- 多线程数据面（默认开启）：tun 写线程把每包约 15 µs 的内核注入开销与主循环的
+  `recvmmsg`/解密/`sendmmsg` 并行；DTLS TX 线程与 RX 线程各用独立 `zxsec_rl`。
+  RX 默认直投模式（`ZX_RX_DIRECT=1`）把解密明文装进 pkt 直接投给 tunwriter，
+  省掉 RX 环拷贝与唤醒管道；pkt 池按尺寸分档复用，CSTP 也有收包高水位背压防 OOM。
+  >2 核默认开启 TX/RX 线程，4 核默认绑核 main=0 / txcrypt=1 / rxcrypt=2 /
+  tunwriter=3，SEC 完成中断跟随 rxcrypt、网卡 IRQ 跟随 txcrypt；2 核默认不绑核。
+  可用 `ZX_AFFINITY=0`、`ZX_TUN_WRITER=0`、`ZX_TX_THREAD=0`、`ZX_RX_THREAD=0`、
+  `ZX_SEC_IRQ_FOLLOW=0`、`ZX_NET_IRQ_FOLLOW=0` 及各 `*_CPU` 环境变量逐项 A/B。
 - DTLS 批量封包的 27KB 输出缓冲从栈移到堆（`g_zx.tx_outbuf`，初始化时
   一次分配），降低主循环栈压力。
-- 单 op 的 `max_data` 按驱动 `max_op_len`（65280）clamp，不再用仅按槽位
-  算出的 65392，避免边界长度的报文被驱动拒绝。
+- 单 op 的 `max_data` 按驱动 `max_op_len`（65280）clamp，并在 64 槽布局下
+  受槽步长约束为 16240，避免边界长度的报文被驱动拒绝。
 - 单包写（DPD/keepalive）的 1700B 栈缓冲改为复用 `g_zx.tx_outbuf`；
   单包写与批量写都在主循环串行调用，不会重入。
 
@@ -335,9 +355,9 @@ OPENCONNECT_OPENSSL` 分支在主分支仍然完整保留，恢复时只需把 `
 ### openconnect：接管 DTLS 数据面
 
 - `dtls_setup()` 里初始化 glue（打开 `/dev/zx279133-sec`、mmap arena、建会话）；
-- `dtls_mainloop()` 的 RX 用 `recvmmsg` 收一批数据报、按记录头展开、一次 `SUBMIT_BATCH` 解密，再按 `AC_PKT_*` 分发；
-- TX 一次榨干 `outgoing_queue`（≤16 包）→ 一次 `SUBMIT_BATCH` → `sendmmsg`；
-- 只有协商出 `DTLS1.2 + AES-GCM` 且设备可用时才接管，其余情况原样走 libssl；压缩开启时自动回落逐包路径。
+- `dtls_mainloop()` 的 RX 用 `recvmmsg` 收一批数据报、按记录头展开、一次 `SUBMIT_BATCH` 解密，再按 `AC_PKT_*` 分发（默认由 DTLS RX 线程承担并直投 tunwriter）；
+- TX 一次榨干 `outgoing_queue`（批上限 `ZXREC_MAX_BATCH=64`，重负载攒批目标默认 16 条、`ZX_TX_TARGET` 可调）→ 一次 `SUBMIT_BATCH` seal → 小记录合并进单个 UDP 数据报后 `sendmmsg`（默认由 DTLS TX 线程承担）；
+- 只有协商出 `DTLS1.2 + AES-GCM` 且设备可用时才接管，其余情况原样走原生 TLS 库；压缩开启时自动回落逐包路径。
 
 `Makefile.in` 补丁只增加两个对象和两条 `.lo` 规则。**不要**同时改 `Makefile.am`：那样 `Makefile.am` 会比 `Makefile.in` 新，make 会尝试调用 automake 重新生成（OpenWrt 构建环境没有 automake），直接 `Error 127`。
 
@@ -354,19 +374,23 @@ DTLS 之外，CSTP（TCP 443 上的 TLS）也接了同一套记录层，做法�
   且已激活时转到 `zxsec_cstp_*()`，所以认证 POST、HTTP CONNECT、CSTP 数据、BYE
   全走记录层；
 - 读方向没有数据报边界：64KB 缓冲 + 按 5B 头切记录，**先攒批再解密**——拿到第一条
-  完整记录后继续非阻塞读，把 socket 里已到达的记录全抽进缓冲，攒到 16 条或读到
-  EAGAIN 才发一次 `SUBMIT_BATCH`（对端没数据时第一次 top-up 就 EAGAIN，不增加延迟）。
-  实测 42425 条记录只用了 2884 次提交，平均 14.7 条/批，84% 的批次满载 16 条；
+  完整记录后继续非阻塞读，把 socket 里已到达的记录全抽进缓冲，攒到运行时上限
+  `rl->max_batch`（默认 64，按驱动上报值 clamp）或读到 EAGAIN 才发一次 `SUBMIT_BATCH`
+  （对端没数据时第一次 top-up 就 EAGAIN，不增加延迟）。`zxsec_rl_stream_parse()` 的解析
+  上限跟随同一个 `rl->max_batch`，避免突发 >16 条时解析与校验不一致而断线。
+  （旧 16 条上限时的实测：42425 条记录用 2884 次提交，平均 14.7 条/批；当前上限 64 后
+  批分布随速率变化，不再以 16 为满载线。）
 - 明文按记录排队，上层的 1 字节读（HTTP 响应头）直接从队列取，语义与 `SSL_read` 一致；
 - 写方向 seq 在 **TLS1.2 从 1 起**（CCS 后 libssl 已用 seq 0 发过 Finished）；**TLS1.3
   两方向都从 0 起**（application traffic key 是全新密钥空间，client Finished 用的是
   handshake traffic key，另一把 key）。之后所有 application_data 都经过本层；一次给
   超过 16KB（HTTP POST 正文）会按 16K 明文切块封装，非阻塞没写完时保留记录、下次用
-  同一块数据重试只续写不重封；
+  同一块数据重试只续写不重封（1 MiB / 64 槽布局下满尺寸 16K 记录的单 op 上限见
+  「已知限制」）；
 - 写方向同样做了攒批，但**不能合并记录**：`ssl_write` 一次只给一个隧道包，记录层
   在写首帧时顺手把 `outgoing_queue` 里已就绪的包一起取走（FIFO，取不下就 requeue），
-  **每帧封一条记录、多条记录走同一次 `SUBMIT_BATCH`**。实测 30 Mbps 上行 1389 次提交
-  封了 16865 条记录，平均 12.1 条/批，多数批次满载 16 条。
+  **每帧封一条记录、多条记录走同一次 `SUBMIT_BATCH`**（旧 16 条上限时实测 30 Mbps 上行
+  平均 12.1 条/批，仅供对比）。
 
 > 为什么不能把多帧并进一条 16K 记录：ocserv 的 `parse_cstp_data()` 有硬校验
 > `buf_size == 8 + pktlen`（`tlslib.c` 一次 `gnutls_record_recv` 只返回一条记录），
@@ -381,7 +405,7 @@ DTLS 之外，CSTP（TCP 443 上的 TLS）也接了同一套记录层，做法�
 与 DTLS 的取舍：TCP 记录通常是 16KB，比 DTLS 的 1.4KB 大一个数量级；但实测
 ocserv 下发的记录普遍只有 ~1KB，所以读方向的攒批是主要收益。写方向受“记录 = 一个
 CSTP 帧”的限制只能攒 ioctl、不能攒记录，收益主要来自把每批的描述符提交次数从
-“每包一次”降到“每 12~16 包一次”。
+“每包一次”降到“每 12~16 包一次”（旧 16 上限实测；现上限 64，高负载下批更大）。
 
 ## GnuTLS 后端
 
@@ -406,7 +430,7 @@ bind 时调用 `oc_zxsec_gnutls_get_seq()` 读取当前 `sequence_number`，避�
 application_data 记录因 nonce/AAD 里的 seq 不匹配被丢弃。
 
 依赖由 `libgnutls` 自己拉起（nettle/gmp/libtasn1/p11-kit），包显式写 `+libgnutls
-+libtasn1`。`gnutls/` 是上游 `libs/gnutls` 包（3.8.10）加一个本项目补丁。
++libtasn1`。`gnutls/` 是上游 `libs/gnutls` 包（3.8.10）加两个本项目补丁（100/110）。
 
 **交叉编译验证**：GnuTLS 3.8.10（带 100 号补丁）与 openconnect 9.12（全部 6 个补丁）
 用 SDK 的 aarch64/musl 工具链完整编译通过；`libgnutls.a` 中存在弱符号
@@ -464,7 +488,7 @@ ZXSEC_DISABLE=1 openconnect ...
 
 ### 先量化：zxsec-arena-bench
 
-继续优化拷贝之前，先用 `openconnect/tests/zxsec-arena-bench.c` 把三个数测出来。
+继续优化拷贝之前，先用 `openconnect/tests/zxsec-arena-bench.c` 把关键数测出来。
 它不进包，只是源码，用 SDK 的交叉编译器单独构建：
 
 ```sh
@@ -475,17 +499,33 @@ scp zxsec-arena-bench root@<router>:/tmp/ && ssh root@<router> /tmp/zxsec-arena-
 
 输出四段：
 
-1. **拷贝代价**：同样长度、同样偏移，`memcpy` 从 arena（`dma_alloc_wc` 的
-   Normal-NC 映射）读 vs 从普通内存读，给出 ns、MB/s 和倍数。**这一段的倍数
-   是判断“要不要改驱动做 cached arena”的唯一依据**——如果 arena 只慢 10%~20%，
-   后面所有拷贝相关的优化都不值得做。
-2. **单条记录加解密**：1400B AES-128-GCM，16 条一批，摊销到每条。
+1. **拷贝代价**：同样长度、同样偏移，`memcpy` 从 arena 读 vs 从普通内存读，
+   给出 ns、MB/s 和倍数。新版 ZWRT 258 已把 `cached_arena` 默认设为 Y
+   （`alloc_pages_exact` + Normal-WB + 按 payload 区间 `dma_sync_*`），
+   这里的差距应显著小于旧 WC arena；用 `cached_arena=0` 可退回 WC 映射做 A/B。
+2. **单条记录加解密**：1400B AES-128-GCM，64 条一批，摊销到每条。
 3. **每批固定开销**：同一批但 payload 只有 16B，几乎只剩 ioctl + 描述符。
 4. **逐条提交**：`count=1` 的对照，用来看批处理到底省了多少。
 
 决策规则：把 (2)+(3) 与 (1) 的 1400B 那一行比。若一条记录的解密 + 摊销
 ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩余 CPU 根本不在拷贝上，
-应转去做 kTLS（CSTP）或抬 MTU，而不是继续抠 `memcpy`。
+应转去调 `spin_us` / 批深 / 多线程绑核，而不是继续抠 `memcpy`。
+
+## 与新版 ZWRT 的兼容与协同
+
+上游 ZWRT 这轮更新后，openconnect 用户态**无需改动**，且直接解决了之前讨论的两处主要瓶颈：
+
+| ZWRT 组件 | 现状 | 对 openconnect 的影响 |
+|---|---|---|
+| `257-crypto-zx279133-ipsec.patch` | ABI v1 未变：ioctl `0x01..0x06`、`ZX_SEC_MAX_BATCH=64`、`ARENA_OPS`；仍无 `USER_PTR` / `QUERY_CAPS` | 完全兼容；`zxsec_userptr_supported()` 收 `-ENOTTY` 自动关闭 `ZXSEC_USERPTR`，退回 arena |
+| `258-crypto-zx279133-ipsec-ktls-opt.patch` | `cached_arena` 默认 Y；`spin_us` 15→150 µs；`ARENA_OPS` 通过 `memcpy(kops, arena_desc)` 兼容 cached arena | WC arena 读回与攒批窗口两项瓶颈由上游直接解决；`spin_us` 是内核侧「延迟换吞吐」窗口，可按需调 |
+| `319-netfilter-flowtable-tunnel-offload.patch` | `nf_flow_table.tun_fastpath` 默认 N | 零代码可试的下行开关；开启前需 A/B 验 fwmark 策略路由、动态 peer MTU/MSS clamping 是否被绕过 |
+| `package/kernel/nnp`（`kmod-nnp` v3.1.0） | 旧 406 与 320..380 in-kernel NPU 补丁退役，统一走 `/dev/nnp` 与 `NNP_IOC_TUN_CFG_V2`（0x0e），自带 `route_fwmark`；`nnp_ctl_cdev.c` 有 `ZTE_NPU_TUN_V2_S_IS_ZX279132` | 132 不再被旧 406 硬 gate；132 的 tun 卸载由「绝对不可行」翻转为「有状态位、待实测」 |
+| `286-net-tun-npu-direct-fastpath.patch` | 增强 `tun_put_user_xdp_gso()`、硬件 csum 透传、`tx_queue_len=2048` | 面向 Fake-IP TUN 栈；`tun_xdp_xmit()` 是上游 `drivers/net/tun.c` 既有函数，286 是增强而非新增实现 |
+
+> 旧结论作废：早期基于 406 的「132 tun 快路径不可行」、把 `IDM RX try_tun`（上行 LAN→tun 注入）当成下行加速、以及「286 缺 `tun_xdp_xmit()` 函数体」，均随源码更新与逐字核查更正。NPU/PPU 只做包分类、metadata 与转发，不能替用户态执行 `read()/write(/dev/net/tun)`；真正读写 tun 字符设备仍在 CPU 侧。
+
+netifd 侧配套：`openconnect/files/openconnect.sh` 在 `proto_openconnect_setup()` 里等待旧进程与同名 tun 清理（硬超时 5 秒，超时打日志后继续启动），修掉接口 restart 时旧 disconnect 慢半拍把 tun down 掉导致的 `Failed to write incoming packet: I/O error`；`luci-app-openconnect` 已去掉与官方 `luci-proto-openconnect` 冲突的 `protocol/openconnect.js`，rpcd 证书写入改为空串=该项不动。
 
 ## 已知限制
 
@@ -496,7 +536,7 @@ ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩�
   一次 `SUBMIT_BATCH`”，无法像 DTLS 那样把多包并成一条大记录；上行每帧仍是一条 ~1.4KB
   的记录，比 DOWN 方向的 ~1KB 记录条数更多，绝对 CPU 也略高。
 - 不支持 TLS 重协商：`HelloRequest` 之类的握手记录进不了记录层，遇到会按连接错误处理并重连（ocserv 默认不主动 renegotiate）。
-- 驱动 `max_batch=16`，单批上限固定；更大的记录（MTU）比更多批次更有效。
+- 驱动 `max_batch=64`，用户态上限固定 64（老内核上报更小值会遵从 clamp）；实际每批 `n` 由积压量决定，内核侧 `spin_us` 默认 150 µs 做攒批窗口。1 MiB / 64 槽布局下槽步长 16 KiB、单 op 上限 16240：MTU 1500 的 CSTP 帧碰不到，但满尺寸 TLS 记录（16384 明文 + 1 类型 + 16 tag = 16401）会撞上限并断线重连；刻意不把 arena 抬到 1.25 MiB（order-9 分配失败率上升且失败会静默退回 WC）。
 - 依赖固件自带 `zx279133` 驱动与 `/dev/zx279133-sec`；没有该设备的固件不要选这个包。
 
 ## 升级版本时
@@ -524,7 +564,7 @@ ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩�
 
 ## 减少用户态拷贝（实验路径）
 
-`zxsec-record.c` / `zxsec-glue.c` 里新增了四条路径，默认开启；任一项设成 `0`
+`zxsec-record.c` / `zxsec-glue.c` 里新增了三条零拷贝路径，默认开启；任一项设成 `0`
 即回到原来的拷贝路径，方便逐项 A/B：
 
 | 环境变量 | 作用 | 关掉后的行为 |
@@ -543,7 +583,9 @@ ioctl 已经是几微秒量级，而 arena 拷贝只有几百纳秒，那么剩�
   可能被 RX 解密覆盖。
 - 同一条 DTLS 数据报里含多条应用记录时，首条留在原槽、后续记录按显式
   `slot_ids[]` 分配到额外槽（只对额外记录拷贝一次），不会整批回退；
-  `ZXREC_RX_ARENA` 需要 arena 至少有 `2 × 16 = 32` 个槽，不足会自动关闭。
+  `ZXREC_RX_ARENA` 需要 arena 至少有 `2 × 16 = 32` 个槽，不足会自动关闭；
+  槽数充足时单次 `recvmmsg` 数据报上限按槽数 / 2 自动放大到最多 32
+  （`ZX_RX_DGRAM` 可调）。
 - `ZXSEC_DEBUG` / `ZXSEC_NO_TXAGG` / `ZXSEC_STATS` / `ZXREC_SW_TAG` 在初始化时
   缓存，热路径不再逐包 `getenv`；软件 tag 开关仍可用
   `zxsec_rl_set_sw_tag()` 在运行时切换。
@@ -570,9 +612,9 @@ rxbuf 里已到达的记录后，若未满且未读空则继续 top-up 直到 EA
 代价：单 op 上限从 65280 降到 **16240**（16 KiB − AAD 128 − tag 16）。CSTP
 帧 ≤ MTU 碰不到，但满尺寸 TLS 记录是 16384 明文 + 1 类型 + 16 tag = 16401，
 差 161 字节装不下，会以记录过长断线重连。要消除这个悬崖就得把槽抬到
-20 KiB，arena 变成 1.25 MiB——**但 `arena_cached` 走 `alloc_pages_exact`，
-1 MiB 是 order-8，1.25 MiB 就是 order-9，分配失败率上升且失败会静默退回
-WC**，所以这里刻意停在 1 MiB。
+20 KiB，arena 变成 1.25 MiB——**但新版 ZWRT 258 的 `cached_arena` 走
+`alloc_pages_exact`，1 MiB 是 order-8，1.25 MiB 就是 order-9，分配失败率上升
+且失败会静默退回 WC**，所以这里刻意停在 1 MiB。
 
 另外 `ARENA_OPS` 会把 4 KiB 的 ops 数组贴在 arena 尾部，64 槽刚好占满时它
 落在第 63 槽里，该槽 payload 上限降为 12144。只有一批真有 64 条记录时才
@@ -582,9 +624,10 @@ WC**，所以这里刻意停在 1 MiB。
 记录，一次 `read()` 通常只有 1–3 条，稳态 n 远小于 64；top-up 只合并「已经
 到达」的记录，不主动等待，所以不增加延迟。上限 64 的价值在于突发/高速率时
 一次 SUBMIT_BATCH 吃掉整批，减少 ioctl 次数。要稳态吃满 64 必须主动 spin
-等数据（内核侧 `sec_spin_us`），那是用延迟换吞吐，用户态刻意不做。
+等数据：内核侧 258 已把 `spin_us` 从 15 µs 提到 150 µs 做攒批窗口，这是
+「延迟换吞吐」，可通过模块参数按需调整，用户态不额外主动等待。
 
-- 四项都只减少用户态 `memcpy`，不改变线上格式，也不碰 `SUBMIT_BATCH` 的次数；
+- 三项都只减少用户态 `memcpy`，不改变线上格式，也不碰 `SUBMIT_BATCH` 的次数；
   验证方式仍是 30Mbps 定速 A/B + `pd1_hw_fifo.enq` + 双后端编译。
 - 统计文件新增 `dtls_busy` / `cstp_busy`（驱动 EBUSY 与 glue 层重试总次数），
   同时修正 `RX_SPLIT` 下 CSTP 写方向 seal 统计未计入的问题。
@@ -595,8 +638,12 @@ WC**，所以这里刻意停在 1 MiB。
 这块大页；解密时把密文地址交给驱动，驱动 `pin_user_pages` + `dma_map_single`
 之后由硬件原地读写，删掉「用户缓冲 → arena」那次 `memcpy`。
 
-需要内核侧配套：`target/linux/zte/patches-7.3/257-crypto-zx279133-ipsec.patch`
-里的 `ZX_SEC_OP_F_USER_PTR`（`zx_sec_op.reserved` 复用为 `user_ptr`）。
+需要内核侧配套 `ZX_SEC_OP_F_USER_PTR`（`zx_sec_op.reserved` 复用为 `user_ptr`）
+与 `ZX_SEC_IOC_QUERY_CAPS`（0x07）。**上游 ZWRT 的 257 补丁没有这两个 UAPI**，
+它们来自 SZWRT fork 的 4 个增量提交（`249c669ada` arena_cached、
+`c614925aa4` USER_PTR_DATA、`28e812e239` spin 缩放、`47f14f1741` QUERY_CAPS），
+未合入上游。上游 258 已用 `cached_arena` 默认 Y 与 `spin_us=150` 解决主要瓶颈，
+因此 USER_PTR 仅作为可选实验路径保留，不建议为它维护分叉内核。
 
 **内核没更新也能跑。** 初始化时用 `ZX_SEC_IOC_QUERY_CAPS`（0x07）探一次
 能力，老驱动的 ioctl `default` 分支返回 `-ENOTTY`，程序据此把
@@ -648,10 +695,11 @@ echo 8 > /proc/sys/vm/nr_hugepages     # 8 × 2 MiB
 **它不是批量路径。** 内核 TLS 的软件实现是逐记录的：每次 `send()` 一条
 记录、一次 `crypto_aead_encrypt`，RX 也是每条记录一次解密。ZX279133 的
 SEC 驱动没有实现 `tls_dev_add`，`CONFIG_TLS_DEVICE` 也没开，所以没有
-“一次 doorbell 处理多条记录”的硬件卸载入口。和现有 16 条一批的
-`SUBMIT_BATCH` 相比，SEC 请求次数会多约 16 倍。它的定位是**简化记录层**
-（去掉用户态 AAD/nonce/seq/批提交），不是省 CPU；是否更快取决于单条 SEC
-请求开销与省下的拷贝/uncached arena 读之间的对比，必须实测。
+“一次 doorbell 处理多条记录”的硬件卸载入口。和现有上限 64 条一批的
+`SUBMIT_BATCH` 相比，满载时 SEC 请求次数会多最多约 64 倍。它的定位是
+**简化记录层**（去掉用户态 AAD/nonce/seq/批提交），不是省 CPU；且新版
+ZWRT 258 已把 `cached_arena` 默认设为 Y，省下的 arena 读回代价进一步缩小，
+不建议作为性能优化方向。
 
 已知限制：
 

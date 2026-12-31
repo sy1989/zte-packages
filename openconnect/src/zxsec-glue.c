@@ -1601,7 +1601,8 @@ int zxsec_dtls_tx_batch(struct openconnect_info *vpninfo)
  * 注意：ZX279133 的 SEC 驱动没有实现 tls_dev_add（CONFIG_TLS_DEVICE 也
  * 没开），所以 kTLS 走的是软件 crypto 路径，每条记录一次异步 aead 请求，
  * 不是批量。这个分支的定位是简化记录层，不是省 CPU；是否更快取决于
- * 单条 SEC 请求开销与省下的拷贝/uncached 读之间的对比。
+ * 单条 SEC 请求开销与省下的拷贝/arena 读之间的对比（新版 ZWRT 258
+ * 已默认 cached_arena，后者收益进一步缩小，不建议作为性能优化方向）。
  *
  * TLS1.3 的 post-handshake 消息（NewSessionTicket / KeyUpdate）kTLS 无法
  * 交给用户态，收到会解密失败，所以 TLS1.3 需要显式 ZXSEC_KTLS_TLS13=1。
@@ -3940,7 +3941,7 @@ static void zx_rx_direct_stats(int *qc, int *fc, int *pc,
 	pthread_mutex_unlock(&rw->lock);
 }
 
-/* 把刚解密的 n 条记录从 WC arena 直接装进 pkt 投给 tunwriter：
+/* 把刚解密的 n 条记录从 arena 直接装进 pkt 投给 tunwriter：
  * 相比旧环路径，省掉 ring 拷贝 + 唤醒管道 + main ring pop memcpy。
  * 音频/控制记录（DPD/KEEPALIVE）在本线程就地处理，不进 tun 队列。 */
 static int zx_rx_direct_publish(struct zx_rxworker *rw, int n)
@@ -4007,9 +4008,10 @@ static int zx_rx_direct_publish(struct zx_rxworker *rw, int n)
 	return 0;
 }
 
-/* 把刚解密的 n 条记录从 WC arena 拷进环形缓冲：先在锁外写入空闲槽
+/* 把刚解密的 n 条记录从 arena 拷进环形缓冲：先在锁外写入空闲槽
  * （消费端只看 head..head+count，不会碰到），再短临界区发布 tail。
- * arena 读很慢（~9us/1400B），所以这次拷贝放在 RX 线程上。 */
+ * 旧 WC arena 读很慢（~9us/1400B），所以这次拷贝放在 RX 线程上；
+ * 新版 ZWRT 258 的 cached_arena 已大幅缓解，直投模式下连这次拷贝也省掉。 */
 static int zx_rxring_publish(struct zx_rxworker *rw, int n)
 {
 	struct zxsec_glue *g = &g_zx;

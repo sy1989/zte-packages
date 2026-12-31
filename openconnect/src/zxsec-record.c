@@ -1,7 +1,7 @@
 /*
  * zxsec-record.c - openconnect 批量记录层实现
  *
- * 底层：/dev/zx279133-sec SUBMIT_BATCH ioctl（≤16 条/次）+ arena mmap。
+ * 底层：/dev/zx279133-sec SUBMIT_BATCH ioctl（上限 64 条/次，实际每批 n 由积压量决定）+ arena mmap。
  * 槽位布局（与 zxsec-gnutls-backend.c / mihomo 反汇编一致）：
  *   [0..127]  AAD
  *   [128..]   数据（加密时明文/解密时密文）
@@ -178,7 +178,7 @@ int zxsec_rl_init(struct zxsec_rl **out)
     /* ARENA_OPS 布局：ops 数组贴 arena 尾部。
      * 数据槽仍占前 max_batch*slot_size 字节、槽数与批深度都不变；与 ops
      * 重叠的那一个槽把 payload 上限让出 ops_bytes（见 rl_slot_cap）。
-     * 这样 1MiB arena / 64KiB slot / batch16（16 槽正好占满）也能启用，
+     * 这样 1MiB arena / 16KiB slot / batch64（64 槽正好占满）也能启用，
      * 不必像旧布局那样要求 arena >= 数据区 + ops 额外空间。
      * 不主动调大 arena，NPU 侧资源占用与原路径完全一致。 */
     {
@@ -189,7 +189,7 @@ int zxsec_rl_init(struct zxsec_rl **out)
         rl->max_data_arena = rl->max_data;
         if (!(env && !strcmp(env, "0")) &&
             rl->arena_size >= data_end && rl->arena_size > ops_bytes) {
-            uint32_t off = rl->arena_size - ops_bytes;   /* ops_bytes=1KiB，天然 8 对齐 */
+            uint32_t off = rl->arena_size - ops_bytes;   /* ops_bytes=4KiB，天然 8 对齐 */
             uint32_t ops_slot = (off / rl->slot_size) * rl->slot_size;
             uint32_t room = off - ops_slot;   /* ops 槽起点到 ops 起点的字节数 */
             /* ops 所在槽要同时放 AAD(128) + payload + tag(16)。留不下就禁用。
@@ -425,7 +425,7 @@ static int zx_one_mode(void)
 }
 
 /* ops 存放位置：ARENA_OPS 启用时直接用 arena 尾部的数组（调用方填充
- * 时即写入 WC arena），否则退回调用方栈上的数组。 */
+ * 时即写入 arena，新版 ZWRT 258 下是 cached arena），否则退回调用方栈上的数组。 */
 static struct zx_sec_op *rl_ops_buf(struct zxsec_rl *rl,
                                     struct zx_sec_op *stack_ops)
 {

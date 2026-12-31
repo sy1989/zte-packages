@@ -83,7 +83,7 @@ void zx_dp_start(struct openconnect_info *vpninfo);
 void zx_dp_stop(struct openconnect_info *vpninfo);
 
 /*
- * DTLS RX 线程：recvmmsg + flatten + SUBMIT_BATCH + 从 WC arena 拷明文
+ * DTLS RX 线程：recvmmsg + flatten + SUBMIT_BATCH + 从 arena 取出明文
  * 全部挪到独立线程（rxcrypt）。默认直投模式（ZX_RX_DIRECT=1）：解密后
  * 直接把明文装进 pkt 投到 tunwriter 队列，省掉 RX 环拷贝、唤醒管道和
  * 主循环 ring pop；主线程每轮只做 TX handoff 与错误检查。pkt 由 rxcrypt
