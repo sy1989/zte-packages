@@ -42,6 +42,7 @@ define Package/zte-iptv-epg-jiangsu/install
 	$(INSTALL_DATA) ./files/mpegts.min.js $(1)/usr/share/zte-iptv-msd/mpegts.min.js
 	$(INSTALL_DATA) ./files/mpegts.LICENSE $(1)/usr/share/zte-iptv-msd/mpegts.LICENSE
 	$(INSTALL_DATA) ./files/gbk2uni.bin $(1)/usr/share/zte-iptv-msd/gbk2uni.bin
+	$(INSTALL_DATA) ./files/extra-channels.txt $(1)/usr/share/zte-iptv-msd/extra-channels.txt
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/90-zte-iptv-epg-jiangsu $(1)/etc/uci-defaults/90-zte-iptv-epg-jiangsu
 	$(INSTALL_DIR) $(1)/www

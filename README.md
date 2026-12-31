@@ -340,6 +340,7 @@ zte-iptv-epg-jiangsu/
     ├── zte-iptv-playlist.uc             # Portal 认证 + 频道表 + EPG（curl + openssl-util，无 Python）
     ├── 90-zte-iptv-epg-jiangsu          # uci-defaults：设置默认认证服务器与 EPG 选项
     ├── gbk2uni.bin                      # GBK→Unicode 表（47.9 KB，musl iconv 没有 GBK）
+    ├── extra-channels.txt               # 补充频道表（Portal 没下发的 4K SDR/HDR，见下）
     ├── player.html / mpegts.min.js / mpegts.LICENSE
 ```
 
@@ -355,6 +356,8 @@ Portal 认证链（`zte-iptv-playlist.uc`）：
 
 M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播地址:端口>`，由 `zte-iptv-msd` 4022 转为 HTTP 流；EPG 写到 `/var/run/zte-iptv-msd/epg_jiangsu.xml`，`/www/epg_jiangsu.xml` 软链向它，M3U 头 `x-tvg-url` 指向该地址。守护进程只在 `zte_msd.main.playlist_enabled=1` 时被 `/etc/init.d/zte-iptv-msd` 拉起，EPG 只在从未成功、距上次成功超过 `playlist_epg_interval` 秒或文件丢失时重拉（1 天节目实测约 2~4 分钟；通道表与 M3U 本身约 2 秒）。
 
+**补充频道（`extra-channels.txt`）**：盐城账号的 Portal 频道表（212 个）里 4K 专区只有 CCTV16 / 江苏 / 北京 / 广东 / 深圳 / 浙江 / 四川 / 湖南 / 东方 / 山东，缺天津、江西、贵州、辽宁、重庆这 5 个省的 4K SDR/HDR，以及 `4K跨年直播1`；这些组播频道在现网实测可正常播放。因此包内附带一份 `extra-channels.txt`（安装到 `/usr/share/zte-iptv-msd/`，格式 `频道号|频道名|组播地址:端口`），生成 `playlist.m3u` 时追加到 Portal 频道之后（共 223 个频道），组播地址与 Portal 列表重复的自动跳过，不参与 Portal 认证与 EPG（没有 ChannelID，没有节目单）。要增删频道：把 `extra-channels.txt` 复制到 `/etc/zte-iptv-msd/extra-channels.txt` 再改，该文件存在时以它为准（替代内置文件）；`playlist_extra_enabled=0` 可整体关闭补充。
+
 配置（`/etc/config/zte_msd` 的 `main` 段；也可在 LuCI「播放列表获取」页填写）：
 
 | 选项 | 说明 |
@@ -368,6 +371,7 @@ M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播
 | `playlist_enabled` | 1 = 启用拉取守护 |
 | `playlist_interval` | 频道表/M3U 刷新间隔秒，默认 3600（1 小时，0 = 仅手动，最小 60）；只做 Portal 认证+频道表，约 2 秒，EPG 另由 `playlist_epg_interval` 控制 |
 | `playlist_epg_enabled` | 1 = 同时生成节目单（默认 1） |
+| `playlist_extra_enabled` | 1 = 把 `extra-channels.txt` 的补充频道追加进 M3U（默认 1；0 = 只用 Portal 频道表） |
 | `playlist_epg_days` | 节目单天数 1..9（默认 3） |
 | `playlist_epg_interval` | 节目单刷新间隔秒（默认 21600 = 6 小时） |
 

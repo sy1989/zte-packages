@@ -30,6 +30,13 @@ const DEFAULT_AUTH_HOST = 'itv.jsinfo.net:8298';
 // is decoded with this table before JSON parsing.
 const GBK_TABLE_PATH = '/usr/share/zte-iptv-msd/gbk2uni.bin';
 const GBK_TABLE_SIZE = 126 * 190 * 2;
+// Extra channels not present in the account's portal channel table
+// (e.g. 4K SDR/HDR channels the portal omits). A user copy in
+// /etc/zte-iptv-msd replaces the bundled file when present.
+const EXTRA_CHANNEL_FILES = [
+	'/etc/zte-iptv-msd/extra-channels.txt',
+	'/usr/share/zte-iptv-msd/extra-channels.txt'
+];
 let gbk_table_raw = null;
 let gbk_table_loaded = false;
 
@@ -738,6 +745,39 @@ function set_error(msg) {
 	return 1;
 }
 
+function load_extra_channels(channels) {
+	let seen = {};
+	for (let ch in channels)
+		seen[ch.target] = true;
+	let out = [];
+	for (let path in EXTRA_CHANNEL_FILES) {
+		let raw = readfile(path);
+		if (raw == null)
+			continue;
+		let lines = split(raw, /\r?\n/);
+		for (let ln in lines) {
+			let line = trim(ln);
+			if (!length(line) || substr(line, 0, 1) == '#')
+				continue;
+			let f = split(line, '|');
+			if (length(f) < 3)
+				continue;
+			let no = +trim(f[0]);
+			let name = trim(f[1]);
+			let target = trim(f[2]);
+			if (!length(name) || !match(target, /^([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+$/))
+				continue;
+			if (seen[target])
+				continue;
+			seen[target] = true;
+			push(out, { id: '', name: name, no: (no > 0 ? no : 0), target: target, mixno: '' });
+		}
+		// user override file replaces the bundled one
+		break;
+	}
+	return out;
+}
+
 function write_m3u(channels, router_ip, port, epg_url) {
 	let lines = [];
 	if (length(epg_url))
@@ -778,6 +818,7 @@ function cmd_fetch() {
 		auth_host: trim('' + (s.playlist_auth_host ?? DEFAULT_AUTH_HOST)),
 		iface_override: trim('' + (s.playlist_itv_iface ?? '')),
 		epg_enabled: ('' + (s.playlist_epg_enabled ?? '1')) != '0',
+		extra_enabled: ('' + (s.playlist_extra_enabled ?? '1')) != '0',
 		epg_days: +((s.playlist_epg_days ?? 3)),
 		epg_interval: +((s.playlist_epg_interval ?? 21600))
 	};
@@ -805,14 +846,26 @@ function cmd_fetch() {
 		let now = time();
 		let old = old_status();
 		let epg_url = cfg.epg_enabled ? ('http://' + router_ip + '/epg_jiangsu.xml') : '';
-		let count = write_m3u(portal.channels, router_ip, port, epg_url);
+		let raw_count = length(portal.channels);
+		let channels = [];
+		for (let ch in portal.channels)
+			push(channels, ch);
+		let extra_count = 0;
+		if (cfg.extra_enabled) {
+			let extra = load_extra_channels(portal.channels);
+			extra_count = length(extra);
+			for (let x in extra)
+				push(channels, x);
+		}
+		let count = write_m3u(channels, router_ip, port, epg_url);
 		let st = {
 			ok: true,
 			last_attempt: now,
 			last_success: now,
 			last_error: '',
 			channel_count: count,
-			raw_channel_count: length(portal.channels),
+			raw_channel_count: raw_count,
+			extra_channel_count: extra_count,
 			m3u_path: M3U_PATH,
 			m3u_url: 'http://' + router_ip + ':' + port + '/playlist.m3u',
 			epg_host: portal.auth_host,
