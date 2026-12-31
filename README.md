@@ -390,6 +390,18 @@ head -3 /var/run/zte-iptv-msd/playlist.m3u
 
 `playlist.status.json` 里有 `channel_count`、`epg_count`、`epg_program_count`、`last_error`、`last_epg_error` 等字段，LuCI 页直接显示。本包与提供相同文件路径的其它 IPTV EPG 扩展包不能同时安装。
 
+**中兴机顶盒在 `ipoe_route` 下拿不到地址（只发 DISCOVER、不回 REQUEST）**：实测盐城中兴机顶盒会丢弃**不带 DHCP option 125** 的 OFFER。对比运营商回包可知其 `option 125` 固定为 `28:35:10:53:48:43:54:43:49:50:54:56:44:48:43:50:41:41:41:28:35:09:30:30:39:30:30:39:30:30:39`（`SHCTCIPTVDHCPAAA` + `009009009`）；dnsmasq 需给机顶盒的静态 host 条目强制下发该选项（`networkid` 必填，否则 OpenWrt 的 dnsmasq 初始化脚本不会生成 `dhcp-option-force`）：
+
+```sh
+uci set dhcp.@host[N].broadcast='1'
+uci set dhcp.@host[N].networkid='zte_iptv_lan'
+uci set dhcp.@host[N].force='1'
+uci set dhcp.@host[N].dhcp_option='125,28:35:10:53:48:43:54:43:49:50:54:56:44:48:43:50:41:41:41:28:35:09:30:30:39:30:30:39:30:30:39'
+uci commit dhcp && /etc/init.d/dnsmasq restart
+```
+
+改完无需重启机顶盒，翻转一下 `lan2` 链路（`ip link set lan2 down; sleep 2; ip link set lan2 up`）它就会重新 DISCOVER → REQUEST → ACK 拿到 `192.168.88.x`。
+
 ## 补丁做了什么
 
 ### OpenSSL 后端（已移出本仓库）
