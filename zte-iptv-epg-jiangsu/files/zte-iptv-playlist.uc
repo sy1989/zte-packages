@@ -25,6 +25,11 @@ const TMP_HDR = WORKDIR + '/.playlist.http.hdr';
 const TMP_JAR = WORKDIR + '/.playlist.cookies';
 const USER_AGENT = 'Mozilla/5.0 (Linux; Android 17; Apple TV) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Safari/537.36';
 const DEFAULT_AUTH_HOST = 'itv.jsinfo.net:8298';
+// Jiangsu ITV catch-up (回看) HLS gateway; reachable via the ITV interface
+// (LAN clients are routed there by the zte_iptv_wan policy rules).
+// Full URL: <CATCHUP_BASE><contentid>/index.m3u8?Playtype=1&Playseek=...
+const CATCHUP_BASE = 'http://180.96.165.41:6060/00000002/';
+const CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek={utc:YmdHMS}-{utcend:YmdHMS}';
 // GBK -> Unicode table (126 lead bytes x 190 trail bytes, little-endian uint16).
 // musl iconv on OpenWrt has no GBK conversion, so prevue_list.jsp (charset=GBK)
 // is decoded with this table before JSON parsing.
@@ -468,6 +473,14 @@ function parse_portal_channels(body) {
 		let mixno = info_map[id];
 		if (mixno == null)
 			mixno = '';
+		// ChannelSDP carries the portal time-shift RTSP URL
+		// (rtsp://.../<type>/<contentid>?AuthInfo=...); the 32-digit
+		// content id is also the id used by the 6060 catch-up server.
+		let sdp = get_attr(raw, 'ChannelSDP') || '';
+		let catchup_id = '';
+		let cm = match(sdp, /rtsp:\/\/[^\/]+\/[0-9]+\/([0-9]+)/);
+		if (cm && length(cm[1]))
+			catchup_id = cm[1];
 		if (!length(name))
 			name = '频道 ' + (length(no) ? no : id);
 		push(out, {
@@ -475,7 +488,8 @@ function parse_portal_channels(body) {
 			name: name,
 			no: (length(no) && match(no, /^[0-9]+$/)) ? +no : 0,
 			target: target,
-			mixno: '' + mixno
+			mixno: '' + mixno,
+			catchup_id: catchup_id
 		});
 	}
 	return out;
@@ -752,9 +766,9 @@ function load_extra_channels(channels) {
 	for (let ch in channels) {
 		seen[ch.target] = true;
 		if (length(ch.id)) {
-			by_id[ch.id] = ch.id;
+			by_id[ch.id] = ch;
 			if (ch.name && by_name[ch.name] == null)
-				by_name[ch.name] = ch.id;
+				by_name[ch.name] = ch;
 		}
 	}
 	let out = [];
@@ -779,18 +793,26 @@ function load_extra_channels(channels) {
 				continue;
 			seen[target] = true;
 			// Optional 4th field: portal channel id or portal channel name
-			// whose EPG (XMLTV channel id) this extra channel reuses.
+			// whose EPG (XMLTV channel id) and catch-up id this extra
+			// channel reuses (e.g. the HD counterpart).
 			let id = '';
+			let catchup_id = '';
 			if (length(f) >= 4) {
 				let epg_ref = trim(f[3]);
 				if (length(epg_ref)) {
-					if (by_id[epg_ref] != null)
-						id = by_id[epg_ref];
-					else if (by_name[epg_ref] != null)
-						id = by_name[epg_ref];
+					let src = by_id[epg_ref];
+					if (src == null)
+						src = by_name[epg_ref];
+					if (src != null) {
+						id = src.id || '';
+						catchup_id = src.catchup_id || '';
+					}
 				}
 			}
-			push(out, { id: id, name: name, no: (no > 0 ? no : 0), target: target, mixno: '' });
+			push(out, {
+				id: id, name: name, no: (no > 0 ? no : 0), target: target,
+				mixno: '', catchup_id: catchup_id
+			});
 		}
 		// user override file replaces the bundled one
 		break;
@@ -798,7 +820,7 @@ function load_extra_channels(channels) {
 	return out;
 }
 
-function write_m3u(channels, router_ip, port, epg_url) {
+function write_m3u(channels, router_ip, port, epg_url, catchup) {
 	let lines = [];
 	if (length(epg_url))
 		push(lines, '#EXTM3U x-tvg-url="' + epg_url + '"');
@@ -813,8 +835,12 @@ function write_m3u(channels, router_ip, port, epg_url) {
 			name = '频道';
 		let id = replace('' + (ch.id || ''), /"/g, "'");
 		let no = (ch.no && ch.no > 0) ? ch.no : (count + 1);
-		push(lines, '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name +
-			'" group-title="IPTV",' + name);
+		let ext = '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name +
+			'" group-title="IPTV"';
+		if (catchup != null && length(ch.catchup_id || ''))
+			ext += ' catchup="default" catchup-days="' + catchup.days +
+				'" catchup-source="' + catchup.base + ch.catchup_id + CATCHUP_QUERY + '"';
+		push(lines, ext + ',' + name);
 		push(lines, 'http://' + router_ip + ':' + port + '/rtp/' + ch.target);
 		count++;
 	}
@@ -839,6 +865,9 @@ function cmd_fetch() {
 		iface_override: trim('' + (s.playlist_itv_iface ?? '')),
 		epg_enabled: ('' + (s.playlist_epg_enabled ?? '1')) != '0',
 		extra_enabled: ('' + (s.playlist_extra_enabled ?? '1')) != '0',
+		catchup_enabled: ('' + (s.playlist_catchup_enabled ?? '1')) != '0',
+		catchup_days: +((s.playlist_catchup_days ?? 3)),
+		catchup_base: trim('' + (s.playlist_catchup_base ?? CATCHUP_BASE)),
 		epg_days: +((s.playlist_epg_days ?? 3)),
 		epg_interval: +((s.playlist_epg_interval ?? 21600))
 	};
@@ -846,6 +875,12 @@ function cmd_fetch() {
 		cfg.auth_host = DEFAULT_AUTH_HOST;
 	cfg.auth_host = replace(cfg.auth_host, /^https?:\/\//, '');
 	cfg.auth_host = replace(cfg.auth_host, /\/+$/, '');
+	if (!length(cfg.catchup_base))
+		cfg.catchup_base = CATCHUP_BASE;
+	if (!match(cfg.catchup_base, /\/$/))
+		cfg.catchup_base += '/';
+	if (!(cfg.catchup_days > 0) || cfg.catchup_days > 30)
+		cfg.catchup_days = 3;
 	if (!length(cfg.epg_days) || cfg.epg_days < 1 || cfg.epg_days > 9)
 		cfg.epg_days = 3;
 	if (!(cfg.epg_interval > 0))
@@ -877,7 +912,17 @@ function cmd_fetch() {
 			for (let x in extra)
 				push(channels, x);
 		}
-		let count = write_m3u(channels, router_ip, port, epg_url);
+		let catchup = null;
+		if (cfg.catchup_enabled)
+			catchup = { base: cfg.catchup_base, days: cfg.catchup_days };
+		let catchup_count = 0;
+		if (catchup != null) {
+			for (let ch in channels) {
+				if (length(ch.catchup_id || ''))
+					catchup_count++;
+			}
+		}
+		let count = write_m3u(channels, router_ip, port, epg_url, catchup);
 		let st = {
 			ok: true,
 			last_attempt: now,
@@ -886,6 +931,8 @@ function cmd_fetch() {
 			channel_count: count,
 			raw_channel_count: raw_count,
 			extra_channel_count: extra_count,
+			catchup_channel_count: catchup_count,
+			catchup_days: (catchup != null) ? catchup.days : 0,
 			m3u_path: M3U_PATH,
 			m3u_url: 'http://' + router_ip + ':' + port + '/playlist.m3u',
 			epg_host: portal.auth_host,

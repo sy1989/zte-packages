@@ -356,7 +356,9 @@ Portal 认证链（`zte-iptv-playlist.uc`）：
 
 M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播地址:端口>`，由 `zte-iptv-msd` 4022 转为 HTTP 流；EPG 写到 `/var/run/zte-iptv-msd/epg_jiangsu.xml`，`/www/epg_jiangsu.xml` 软链向它，M3U 头 `x-tvg-url` 指向该地址。守护进程只在 `zte_msd.main.playlist_enabled=1` 时被 `/etc/init.d/zte-iptv-msd` 拉起，EPG 只在从未成功、距上次成功超过 `playlist_epg_interval` 秒或文件丢失时重拉（1 天节目实测约 2~4 分钟；通道表与 M3U 本身约 2 秒）。
 
-**补充频道（`extra-channels.txt`）**：盐城账号的 Portal 频道表（212 个）里 4K 专区只有 CCTV16 / 江苏 / 北京 / 广东 / 深圳 / 浙江 / 四川 / 湖南 / 东方 / 山东，缺天津、江西、贵州、辽宁、重庆这 5 个省的 4K SDR/HDR，以及 `4K跨年直播1`；这些组播频道在现网实测可正常播放。因此包内附带一份 `extra-channels.txt`（安装到 `/usr/share/zte-iptv-msd/`，格式 `频道号|频道名|组播地址:端口|EPG来源`），生成 `playlist.m3u` 时追加到 Portal 频道之后（共 223 个频道），组播地址与 Portal 列表重复的自动跳过，不参与 Portal 认证与 EPG 拉取（没有 ChannelID）。第 4 列填 Portal 已有频道的 ID 或频道名（内置文件填的是 `天津卫视HD` 这类 HD 频道），生成 M3U 时把该频道的 `tvg-id` 借给补充频道，从而显示同台 SDR/HD 版本的节目单；`4K跨年直播1` 留空，无节目单。要增删频道：把 `extra-channels.txt` 复制到 `/etc/zte-iptv-msd/extra-channels.txt` 再改，该文件存在时以它为准（替代内置文件）；`playlist_extra_enabled=0` 可整体关闭补充。
+**补充频道（`extra-channels.txt`）**：盐城账号的 Portal 频道表（212 个）里 4K 专区只有 CCTV16 / 江苏 / 北京 / 广东 / 深圳 / 浙江 / 四川 / 湖南 / 东方 / 山东，缺天津、江西、贵州、辽宁、重庆这 5 个省的 4K SDR/HDR，以及 `4K跨年直播1`；这些组播频道在现网实测可正常播放。因此包内附带一份 `extra-channels.txt`（安装到 `/usr/share/zte-iptv-msd/`，格式 `频道号|频道名|组播地址:端口|EPG/回看来源`），生成 `playlist.m3u` 时追加到 Portal 频道之后（共 223 个频道），组播地址与 Portal 列表重复的自动跳过，不参与 Portal 认证与 EPG 拉取（没有 ChannelID）。第 4 列填 Portal 已有频道的 ID 或频道名（内置文件填的是 `天津卫视HD` 这类 HD 频道），生成 M3U 时把该频道的 `tvg-id` 和回看 ID 借给补充频道，从而显示同台 SDR/HD 版本的节目单、且回看可播（回看内容为 HD 版）；`4K跨年直播1` 留空，无节目单/回看。要增删频道：把 `extra-channels.txt` 复制到 `/etc/zte-iptv-msd/extra-channels.txt` 再改，该文件存在时以它为准（替代内置文件）；`playlist_extra_enabled=0` 可整体关闭补充。
+
+**回看（catchup）**：`frameset_builder.jsp` 的每条 `Channel` 配置里带 `ChannelSDP`（`igmp://...|rtsp://180.100.72.210:554/<type>/<contentid>?AuthInfo=...` 时移地址），其中 32 位 `contentid` 同时是回看服务器 `180.96.165.41:6060` 的 ID。生成 M3U 时给每个有 `contentid` 的频道写 `catchup="default" catchup-days="3" catchup-source="http://180.96.165.41:6060/00000002/<contentid>/index.m3u8?Playtype=1&Playseek={utc:YmdHMS}-{utcend:YmdHMS}"`（与 ZWRT 自带 `kodi.m3u` 格式一致，适配 TiviMate/Kodi 等支持 catchup 的播放器；内置网页播放器仍是 mpegts.js 直播，不支持回看）。实测 212 个 Portal 频道里约 180 个有回看内容（广播、4K HDR、限免、多机位、购物等会 404，属回看服务器本身未收录）；LAN 客户端到 `180.96.x` 已有 `ip rule 150 to 180.96.0.0/12 lookup 108` 走 ITV 路由，可直接访问回看地址（源地址经路由 NAT 为 `zte_iptv_wan` 的 ITV 地址）。
 
 配置（`/etc/config/zte_msd` 的 `main` 段；也可在 LuCI「播放列表获取」页填写）：
 
@@ -372,6 +374,9 @@ M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播
 | `playlist_interval` | 频道表/M3U 刷新间隔秒，默认 3600（1 小时，0 = 仅手动，最小 60）；只做 Portal 认证+频道表，约 2 秒，EPG 另由 `playlist_epg_interval` 控制 |
 | `playlist_epg_enabled` | 1 = 同时生成节目单（默认 1） |
 | `playlist_extra_enabled` | 1 = 把 `extra-channels.txt` 的补充频道追加进 M3U（默认 1；0 = 只用 Portal 频道表） |
+| `playlist_catchup_enabled` | 1 = 给 M3U 的频道写 `catchup-source` 回看地址（默认 1；0 = 不写） |
+| `playlist_catchup_days` | `catchup-days` 天数（默认 3，1..30） |
+| `playlist_catchup_base` | 可选，回看地址前缀，默认 `http://180.96.165.41:6060/00000002/` |
 | `playlist_epg_days` | 节目单天数 1..9（默认 3） |
 | `playlist_epg_interval` | 节目单刷新间隔秒（默认 21600 = 6 小时） |
 

@@ -151,7 +151,7 @@ check "TR069 运营商私有参数模板与隔离" \
 
 # 关键补丁都在
 check "江苏电信 IPTV 播放列表/EPG 包完整" \
-	"[ -f package/feeds/zte/zte-iptv-epg-jiangsu/files/gbk2uni.bin ] && grep -q 'gbk2uni.bin' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile && grep -q 'playlist_epg_enabled' package/feeds/zte/zte-iptv-epg-jiangsu/files/zte-iptv-playlist.uc && grep -q 'extra-channels.txt' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile && [ -f package/feeds/zte/zte-iptv-epg-jiangsu/files/extra-channels.txt ] && grep -q 'CONFLICTS:=zte-iptv-epg-shanghai' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile"
+	"[ -f package/feeds/zte/zte-iptv-epg-jiangsu/files/gbk2uni.bin ] && grep -q 'gbk2uni.bin' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile && grep -q 'playlist_epg_enabled' package/feeds/zte/zte-iptv-epg-jiangsu/files/zte-iptv-playlist.uc && grep -q 'catchup-source' package/feeds/zte/zte-iptv-epg-jiangsu/files/zte-iptv-playlist.uc && grep -q 'extra-channels.txt' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile && [ -f package/feeds/zte/zte-iptv-epg-jiangsu/files/extra-channels.txt ] && grep -q 'CONFLICTS:=zte-iptv-epg-shanghai' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile"
 
 check "gnutls keyhook 补丁" \
 	"[ -f package/feeds/zte/gnutls/patches/100-zxsec-key-hook.patch ]"
