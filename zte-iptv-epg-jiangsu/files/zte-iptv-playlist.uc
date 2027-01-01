@@ -1002,6 +1002,14 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 				'" catchup-source="' + src + '"';
 		}
 		push(lines, ext + ',' + name);
+		// Kodi's inputstream.ffmpegdirect crashes (access violation in
+		// SeekCatchupStream -> OpenWithFFmpeg, Windows Kodi 21 + addon 21.3.8)
+		// when seeking a catchup stream. Pin catchup channels to Kodi's
+		// built-in ffmpeg inputstream instead: IPTV Simple still resolves the
+		// catchup URL template itself, and the player then seeks inside the
+		// VOD HLS playlist natively without reopening the ffmpegdirect stream.
+		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id))
+			push(lines, '#KODIPROP:inputstream=inputstream.ffmpeg');
 		push(lines, 'http://' + router_ip + ':' + port + '/rtp/' + ch.target);
 		count++;
 	}
