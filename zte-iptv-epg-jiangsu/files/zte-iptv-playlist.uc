@@ -763,7 +763,11 @@ function fetch_prevue(cfg, portal_base, frame_headers, src_ch, target_id, days, 
 			if (seen[key])
 				continue;
 			seen[key] = 1;
-			push(progs, '<programme start="' + st + '" stop="' + en + '" channel="' + xml_escape(target_id) + '">\n' +
+			// " +0800" TZ suffix: XMLTV times without one are treated as
+			// UTC by spec-compliant parsers (OTT Navigator included),
+			// which shifts catchup template fills 8h into the future and
+			// makes every programme play the same "latest/live" window.
+			push(progs, '<programme start="' + st + ' +0800" stop="' + en + ' +0800" channel="' + xml_escape(target_id) + '">\n' +
 				'<title lang="zh">' + xml_escape(title) + '</title>\n' +
 				'</programme>');
 			got++;
