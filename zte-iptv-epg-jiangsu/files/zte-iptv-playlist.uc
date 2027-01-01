@@ -30,24 +30,34 @@ const DEFAULT_AUTH_HOST = 'itv.jsinfo.net:8298';
 // Full URL: <CATCHUP_BASE><contentid>/index.m3u8?Playtype=1&Playseek=...
 const CATCHUP_BASE = 'http://180.96.165.41:6060/00000002/';
 const CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek={utc:YmdHMS}-{utcend:YmdHMS}';
-// Content ids whose catch-up (回看) always returns HTTP 404 on the Jiangsu
-// server (tested 2027-01-01 across 6 time slots on the Yancheng account).
-// These are the 9 portal 4K HDR channels whose ChannelSDP carries an id the
-// catch-up gateway does not serve at all; writing catchup-source for them
-// breaks live playback in players that use catchup for live TV (Kodi
-// "play EPG as live"), so skip them.
-// NOTE: the 4K SDR channels (e.g. 浙江/湖南卫视4KSDR) DO have catch-up, only
-// a few programmes return 404 (server-side gaps), so they are kept.
-const NO_CATCHUP_IDS = [
+// 4K HDR channels: the 6060 HLS catch-up always returns HTTP 404 for their
+// content ids, but the portal timeshift RTSP path
+// (rtsp://<host>:554/00000001/<videoid>, same id as ChannelSDP) does serve
+// the full catch-up over RTSP when given a Playseek range. Tested 2027-01-01:
+// works without AuthInfo/usercode/stbid, returns HEVC 3840x2160, Playseek
+// honoured (30 min window = duration 1800). RTSP is UDP-only here, so the
+// player must use rtsp_transport=udp.
+const RTSP_CATCHUP_BASE = 'rtsp://180.100.72.210:554/00000001/';
+const RTSP_CATCHUP_QUERY = '?Playseek={utc:YmdHMS}-{utcend:YmdHMS}';
+const RTSP_CATCHUP_IDS = [
 	'01000000000000000000000239595559', // 东方卫视4KHDR
 	'01000000000000000000000237706555', // 北京卫视4KHDR
 	'01000000000000000000000239595444', // 四川卫视4KHDR
 	'01000000000000000000000239595563', // 山东卫视4KHDR
-	'01000000000000000000000238060080', // 广东卫视4KHDR
 	'01000000000000000000000238866526', // 江苏卫视4KHDR
 	'01000000000000000000000239595122', // 浙江卫视4KHDR
-	'01000000000000000000000238060232', // 深圳卫视4KHDR
 	'01000000000000000000000239595496'  // 湖南卫视4KHDR
+];
+// Content ids with no catch-up at all on the Jiangsu server (6060 HLS 404
+// and RTSP timeshift "562 Wait MLSS TimeOut" in every tested slot).
+// These are the 广东/深圳 4K HDR channels; writing catchup-source for them
+// breaks live playback in players that use catchup for live TV (Kodi
+// "play EPG as live"), so skip them.
+// NOTE: the 4K SDR channels (e.g. 浙江/湖南卫视4KSDR) DO have HLS catch-up,
+// only a few programmes return 404 (server-side gaps), so they stay on 6060.
+const NO_CATCHUP_IDS = [
+	'01000000000000000000000238060080', // 广东卫视4KHDR
+	'01000000000000000000000238060232'  // 深圳卫视4KHDR
 ];
 
 function catchup_ok(id) {
@@ -55,6 +65,13 @@ function catchup_ok(id) {
 		if (x == id)
 			return false;
 	return true;
+}
+
+function rtsp_catchup(id) {
+	for (let x in RTSP_CATCHUP_IDS)
+		if (x == id)
+			return true;
+	return false;
 }
 // GBK -> Unicode table (126 lead bytes x 190 trail bytes, little-endian uint16).
 // musl iconv on OpenWrt has no GBK conversion, so prevue_list.jsp (charset=GBK)
@@ -932,9 +949,15 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 		group = replace(group, /"/g, "'");
 		let ext = '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name +
 			'" group-title="' + group + '"';
-		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id))
+		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id)) {
+			let src = '';
+			if (rtsp_catchup(ch.catchup_id))
+				src = RTSP_CATCHUP_BASE + ch.catchup_id + RTSP_CATCHUP_QUERY;
+			else
+				src = catchup.base + ch.catchup_id + CATCHUP_QUERY;
 			ext += ' catchup="default" catchup-days="' + catchup.days +
-				'" catchup-source="' + catchup.base + ch.catchup_id + CATCHUP_QUERY + '"';
+				'" catchup-source="' + src + '"';
+		}
 		push(lines, ext + ',' + name);
 		push(lines, 'http://' + router_ip + ':' + port + '/rtp/' + ch.target);
 		count++;
