@@ -30,11 +30,14 @@ const DEFAULT_AUTH_HOST = 'itv.jsinfo.net:8298';
 // Full URL: <CATCHUP_BASE><contentid>/index.m3u8?Playtype=1&Playseek=...
 const CATCHUP_BASE = 'http://180.96.165.41:6060/00000002/';
 const CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek={utc:YmdHMS}-{utcend:YmdHMS}';
-// Content ids whose catch-up (回看) returns HTTP 404 on the Jiangsu server
-// (tested 2026-12-31 on the Yancheng account). They are 4K SDR/HDR channels
-// whose portal ChannelSDP carries an id the catch-up gateway does not serve;
-// writing catchup-source for them breaks live playback in players that use
-// catchup for live TV (Kodi "play EPG as live"), so skip them.
+// Content ids whose catch-up (回看) always returns HTTP 404 on the Jiangsu
+// server (tested 2027-01-01 across 6 time slots on the Yancheng account).
+// These are the 9 portal 4K HDR channels whose ChannelSDP carries an id the
+// catch-up gateway does not serve at all; writing catchup-source for them
+// breaks live playback in players that use catchup for live TV (Kodi
+// "play EPG as live"), so skip them.
+// NOTE: the 4K SDR channels (e.g. 浙江/湖南卫视4KSDR) DO have catch-up, only
+// a few programmes return 404 (server-side gaps), so they are kept.
 const NO_CATCHUP_IDS = [
 	'01000000000000000000000239595559', // 东方卫视4KHDR
 	'01000000000000000000000237706555', // 北京卫视4KHDR
@@ -44,9 +47,7 @@ const NO_CATCHUP_IDS = [
 	'01000000000000000000000238866526', // 江苏卫视4KHDR
 	'01000000000000000000000239595122', // 浙江卫视4KHDR
 	'01000000000000000000000238060232', // 深圳卫视4KHDR
-	'01000000000000000000000239595496', // 湖南卫视4KHDR
-	'01000000000000000000000239595112', // 浙江卫视4KSDR
-	'01000000000000000000000239595494'  // 湖南卫视4KSDR
+	'01000000000000000000000239595496'  // 湖南卫视4KHDR
 ];
 
 function catchup_ok(id) {
