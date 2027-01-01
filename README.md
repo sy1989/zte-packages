@@ -353,7 +353,7 @@ Portal 认证链（`zte-iptv-playlist.uc`）：
 2. `Authenticator` = `3DES-EDE-ECB( RAND$AuthInfo$UserID$STBID$ITV_IP$MAC$$CTC )`（key = 密码右补 `0` 到 24 字节，输出大写 hex）；
 3. `POST /uploadAuthInfo`（`AccessMethod=dhcp`）拿 `UserToken` / `EPGDomain` / `UserGroupNMB`；
 4. `getServiceList` → EPG `index.jsp` → 负载均衡页（下发 `JSESSIONID` + `X-Frame-SessionID`）→ `funcportalauth.jsp` → `frameset_judger.jsp` → `frameset_builder.jsp`，解析 212 个频道（`ChannelID` / `ChannelName` / `ChannelURL=igmp://...` / `mixNo`）；
-5. `prevue_list.jsp?channelcode=<ChannelID>&dateindex=<0..8>` 拉节目单，响应是 **GBK**，用内置 `gbk2uni.bin` 解码后写 XMLTV `<tv>`（每频道 0..8 天对应今天倒数到 8 天前，`dateindex` 0 为今天）。
+5. `prevue_list.jsp?channelcode=<ChannelID>&dateindex=<-1..8>` 拉节目单，响应是 **GBK**，用内置 `gbk2uni.bin` 解码后写 XMLTV `<tv>`（`dateindex` -1 为明天、0 为今天、1..8 为昨天到 8 天前；程序抓 `-1..(playlist_epg_days-1)`，默认 3 即明天 + 今天 + 昨天 + 前天，共 4 天；实测 `-1` 返回 `isFuture=1` 的明天节目，`-2` 及以下为空，服务器只提供明天 1 天未来节目单）。
 
 M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播地址:端口>`，由 `zte-iptv-msd` 4022 转为 HTTP 流；EPG 写到 `/var/run/zte-iptv-msd/epg_jiangsu.xml`，`/www/epg_jiangsu.xml` 软链向它，M3U 头 `x-tvg-url` 指向该地址。守护进程只在 `zte_msd.main.playlist_enabled=1` 时被 `/etc/init.d/zte-iptv-msd` 拉起，EPG 只在从未成功、距上次成功超过 `playlist_epg_interval` 秒或文件丢失时重拉（1 天节目实测约 2~4 分钟；通道表与 M3U 本身约 2 秒）。
 
@@ -389,7 +389,7 @@ M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播
 | `playlist_catchup_enabled` | 1 = 给 M3U 的频道写 `catchup-source` 回看地址（默认 1；0 = 不写） |
 | `playlist_catchup_days` | `catchup-days` 天数（默认 3，1..30） |
 | `playlist_catchup_base` | 可选，回看地址前缀，默认 `http://180.96.165.41:6060/00000002/` |
-| `playlist_epg_days` | 节目单天数 1..9（默认 3） |
+| `playlist_epg_days` | 节目单天数 1..9（默认 3）；另固定多抓 1 天明天，XMLTV 共 `days+1` 天 |
 | `playlist_epg_interval` | 节目单刷新间隔秒（默认 21600 = 6 小时） |
 
 前提：已有可用的 ITV IPoE 会话（`zte_iptv_wan` 在 `br-iptv`/`pon.<vlan>` 上拿到 `10.x` 内网地址）。手动验证：

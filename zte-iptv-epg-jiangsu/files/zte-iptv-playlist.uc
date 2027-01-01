@@ -7,7 +7,7 @@
 //   /auth (CTCGetAuthInfo) -> 3DES Authenticator -> /uploadAuthInfo ->
 //   getServiceList -> EPG index.jsp -> load-balanced index.jsp ->
 //   funcportalauth.jsp -> frameset_builder.jsp (channel table) ->
-//   prevue_list.jsp (program guide, dateindex 0..8 = today..-8d).
+//   prevue_list.jsp (program guide, dateindex -1..8 = tomorrow, today..-8d).
 //
 // The ITV IPv4 source address is taken from the existing router-side IPoE
 // session managed by zte-iptv-ctl (zte_iptv_wan on br-iptv / pon.<vlan>);
@@ -716,7 +716,10 @@ const EPG_BORROW_NAMES = {
 
 function fetch_prevue(cfg, portal_base, frame_headers, src_ch, target_id, days, seen, progs) {
 	let got = 0;
-	for (let d = 0; d < days; d++) {
+	// dateindex -1 is tomorrow (verified 2027-01-01: returns 2027-01-02 with
+	// isFuture=1; -2 and below are empty). Fetch tomorrow plus today..-(days-1),
+	// i.e. days+1 days total.
+	for (let d = -1; d < days; d++) {
 		let rec = 'userId%3D' + urlencode(cfg.userid) + '%26channelId%3D' +
 			urlencode(src_ch.mixno) + '%26num%3D6';
 		let url = portal_base + '/iptvepg/frame1194/CHANNEL_PLAYER_UTILS/datas/prevue_list.jsp' +
