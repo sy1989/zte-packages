@@ -689,54 +689,97 @@ function parse_epg_time(s) {
 	return m[1] + m[2] + m[3] + m[4] + m[5] + m[6] + ' +0800';
 }
 
+// Portal channels whose own prevue_list.jsp query returns no programmes on
+// the Jiangsu EPG server (verified 2027-01-01: every 4K HDR/SDR channel
+// except 江苏卫视4KHDR/4KSDR is empty), mapped to the same-station HD
+// channel whose guide is available. fetch_epg queries the HD channel but
+// stores the programmes under the 4K channel's own XMLTV id, so players
+// show EPG (and therefore the catch-up menu) for the 4K channel.
+const EPG_BORROW_NAMES = {
+	'东方卫视4KHDR': '东方卫视HD',
+	'东方卫视4KSDR': '东方卫视HD',
+	'北京卫视4KHDR': '北京卫视HD',
+	'北京卫视4K': '北京卫视HD',
+	'浙江卫视4KHDR': '浙江卫视HD',
+	'浙江卫视4KSDR': '浙江卫视HD',
+	'四川卫视4KHDR': '四川卫视HD',
+	'四川卫视4KSDR': '四川卫视HD',
+	'湖南卫视4KHDR': '湖南卫视HD',
+	'湖南卫视4KSDR': '湖南卫视HD',
+	'山东卫视4KHDR': '山东卫视HD',
+	'山东卫视4KSDR': '山东卫视HD',
+	'广东卫视4KHDR': '广东卫视HD',
+	'广东卫视4KSDR': '广东卫视HD',
+	'深圳卫视4KHDR': '深圳卫视HD',
+	'深圳卫视4KSDR': '深圳卫视HD'
+};
+
+function fetch_prevue(cfg, portal_base, frame_headers, src_ch, target_id, days, seen, progs) {
+	let got = 0;
+	for (let d = 0; d < days; d++) {
+		let rec = 'userId%3D' + urlencode(cfg.userid) + '%26channelId%3D' +
+			urlencode(src_ch.mixno) + '%26num%3D6';
+		let url = portal_base + '/iptvepg/frame1194/CHANNEL_PLAYER_UTILS/datas/prevue_list.jsp' +
+			'?channelcode=' + urlencode(src_ch.id) +
+			'&framecode=frame1194&versiondir=CHANNEL_PLAYER_UTILS' +
+			'&dateindex=' + d + '&stbtype=hd&recommpara=' + rec + '&debug=&ajax=1';
+		let r = http_request({
+			method: 'GET', url: url, iface: cfg.iface, cookie_jar: true,
+			headers: frame_headers
+		});
+		if (r.code != 200)
+			continue;
+		let data = null;
+		try {
+			// prevue_list.jsp is served as text/plain;charset=GBK.
+			data = json(trim(gbk_to_utf8(r.body)));
+		} catch (e) {
+			data = null;
+		}
+		if (data == null || type(data) != 'object' || type(data.channelPrevue) != 'array')
+			continue;
+		for (let p in data.channelPrevue) {
+			let title = trim(p.prevuename || '');
+			let st = parse_epg_time(p.begintime);
+			let en = parse_epg_time(p.endtime);
+			if (!length(title) || !length(st) || !length(en))
+				continue;
+			let key = target_id + '|' + (p.prevuecode || (st + '|' + en));
+			if (seen[key])
+				continue;
+			seen[key] = 1;
+			push(progs, '<programme start="' + st + '" stop="' + en + '" channel="' + xml_escape(target_id) + '">\n' +
+				'<title lang="zh">' + xml_escape(title) + '</title>\n' +
+				'</programme>');
+			got++;
+		}
+	}
+	return got;
+}
+
 function fetch_epg(cfg, channels, portal_base, frame_headers, days) {
 	let seen = {};
 	let have = {};
 	let progs = [];
 	let count = 0;
+	let by_name = {};
+	for (let ch in channels) {
+		if (ch.name && by_name[ch.name] == null)
+			by_name[ch.name] = ch;
+	}
 	for (let ch in channels) {
 		if (!length(ch.mixno))
 			continue;
-		let got = 0;
-		for (let d = 0; d < days; d++) {
-			let rec = 'userId%3D' + urlencode(cfg.userid) + '%26channelId%3D' +
-				urlencode(ch.mixno) + '%26num%3D6';
-			let url = portal_base + '/iptvepg/frame1194/CHANNEL_PLAYER_UTILS/datas/prevue_list.jsp' +
-				'?channelcode=' + urlencode(ch.id) +
-				'&framecode=frame1194&versiondir=CHANNEL_PLAYER_UTILS' +
-				'&dateindex=' + d + '&stbtype=hd&recommpara=' + rec + '&debug=&ajax=1';
-			let r = http_request({
-				method: 'GET', url: url, iface: cfg.iface, cookie_jar: true,
-				headers: frame_headers
-			});
-			if (r.code != 200)
-				continue;
-			let data = null;
-			try {
-				// prevue_list.jsp is served as text/plain;charset=GBK.
-				data = json(trim(gbk_to_utf8(r.body)));
-			} catch (e) {
-				data = null;
-			}
-			if (data == null || type(data) != 'object' || type(data.channelPrevue) != 'array')
-				continue;
-			for (let p in data.channelPrevue) {
-				let title = trim(p.prevuename || '');
-				let st = parse_epg_time(p.begintime);
-				let en = parse_epg_time(p.endtime);
-				if (!length(title) || !length(st) || !length(en))
-					continue;
-				let key = ch.id + '|' + (p.prevuecode || (st + '|' + en));
-				if (seen[key])
-					continue;
-				seen[key] = 1;
-				push(progs, '<programme start="' + st + '" stop="' + en + '" channel="' + xml_escape(ch.id) + '">\n' +
-					'<title lang="zh">' + xml_escape(title) + '</title>\n' +
-					'</programme>');
-				got++;
-				count++;
+		let got = fetch_prevue(cfg, portal_base, frame_headers, ch, ch.id, days, seen, progs);
+		if (got == 0) {
+			let bn = EPG_BORROW_NAMES[ch.name];
+			if (bn != null) {
+				let donor = by_name[bn];
+				if (donor != null && length(donor.mixno) && donor.id != ch.id)
+					got = fetch_prevue(cfg, portal_base, frame_headers, donor, ch.id, days, seen, progs);
 			}
 		}
+		count += got;
 		if (got > 0)
 			have[ch.id] = 1;
 	}
