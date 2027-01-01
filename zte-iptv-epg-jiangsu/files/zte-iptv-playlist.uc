@@ -46,8 +46,16 @@ const RTSP_CATCHUP_QUERY = '?Playseek={utc:YmdHMS}-{utcend:YmdHMS}';
 // argument: parts of (local - 8h) == UTC wall clock, since the portal is
 // CST (UTC+8). Requires OTT Navigator >= 1.7.4.
 // https://faq.ott-nav.com/formats/catchup
-const OTT_UTC = '{start-year:-8h}{start-mon:-8h}{start-day:-8h}{start-hour:-8h}{start-min:-8h}{start-sec:-8h}';
-const OTT_UTCEND = '{end-year:-8h}{end-mon:-8h}{end-day:-8h}{end-hour:-8h}{end-min:-8h}{end-sec:-8h}';
+// NOTE: verified by decompiling OTT Navigator 1.7.7.1 (classes4.dex,
+// enum ix4): the date-part variables exist ONLY in the dollar-prefixed
+// form "${start-year}" / "${start-year:<shift>}"; the brace form
+// "{start-year:...}" is NOT a token and stays in the URL verbatim
+// (OTT then falls back to live on the failing archive URL). The shift
+// argument supports s/m/h/d suffixes and negative values and is applied
+// on the epoch before formatting (safe across midnight). Assumes the
+// device timezone is CST (Asia/Shanghai), matching the portal.
+const OTT_UTC = '${start-year:-8h}${start-mon:-8h}${start-day:-8h}${start-hour:-8h}${start-min:-8h}${start-sec:-8h}';
+const OTT_UTCEND = '${end-year:-8h}${end-mon:-8h}${end-day:-8h}${end-hour:-8h}${end-min:-8h}${end-sec:-8h}';
 const OTT_CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek=' + OTT_UTC + '-' + OTT_UTCEND;
 const OTT_RTSP_CATCHUP_QUERY = '?Playseek=' + OTT_UTC + '-' + OTT_UTCEND;
 const M3U_OTT_PATH = WORKDIR + '/playlist-ott.m3u';
