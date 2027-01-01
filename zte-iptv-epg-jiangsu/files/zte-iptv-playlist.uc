@@ -39,6 +39,18 @@ const CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek={utc:YmdHMS}-{utcend:YmdH
 // player must use rtsp_transport=udp.
 const RTSP_CATCHUP_BASE = 'rtsp://180.100.72.210:554/00000001/';
 const RTSP_CATCHUP_QUERY = '?Playseek={utc:YmdHMS}-{utcend:YmdHMS}';
+// OTT Navigator cannot use the IPTV-Simple {utc:YmdHMS} format spec: it
+// falls back to {utc} = unix epoch, and the 6060 node returns 400 for epoch
+// values (verified 2027-01-01) while accepting only UTC "YmdHMS" strings.
+// Use OTT's date-part variables (device timezone) with its 1.7.4 time-shift
+// argument: parts of (local - 8h) == UTC wall clock, since the portal is
+// CST (UTC+8). Requires OTT Navigator >= 1.7.4.
+// https://faq.ott-nav.com/formats/catchup
+const OTT_UTC = '{start-year:-8h}{start-mon:-8h}{start-day:-8h}{start-hour:-8h}{start-min:-8h}{start-sec:-8h}';
+const OTT_UTCEND = '{end-year:-8h}{end-mon:-8h}{end-day:-8h}{end-hour:-8h}{end-min:-8h}{end-sec:-8h}';
+const OTT_CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek=' + OTT_UTC + '-' + OTT_UTCEND;
+const OTT_RTSP_CATCHUP_QUERY = '?Playseek=' + OTT_UTC + '-' + OTT_UTCEND;
+const M3U_OTT_PATH = WORKDIR + '/playlist-ott.m3u';
 const RTSP_CATCHUP_IDS = [
 	'01000000000000000000000239595559', // 东方卫视4KHDR
 	'01000000000000000000000237706555', // 北京卫视4KHDR
@@ -972,7 +984,7 @@ function reorder_channels(channels, order) {
 	return { channels: out, matched: length(slots) };
 }
 
-function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
+function write_m3u(channels, router_ip, port, epg_url, catchup, sequential, variant) {
 	let lines = [];
 	if (length(epg_url))
 		push(lines, '#EXTM3U x-tvg-url="' + epg_url + '"');
@@ -999,7 +1011,14 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id)) {
 			let src = '';
 			is_rtsp = rtsp_catchup(ch.catchup_id);
-			if (is_rtsp)
+			// OTT Navigator variant: it does not know the "vod" catchup
+			// type (its types are default/append/shift/archive/timeshift/
+			// flussonic/xc), so write "default" (= fill catchup-source
+			// variables verbatim) and its own template syntax.
+			if (variant == 'ott')
+				src = is_rtsp ? (RTSP_CATCHUP_BASE + ch.catchup_id + OTT_RTSP_CATCHUP_QUERY)
+					      : (catchup.base + ch.catchup_id + OTT_CATCHUP_QUERY);
+			else if (is_rtsp)
 				src = RTSP_CATCHUP_BASE + ch.catchup_id + RTSP_CATCHUP_QUERY;
 			else
 				src = catchup.base + ch.catchup_id + CATCHUP_QUERY;
@@ -1013,11 +1032,14 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 			// as plain VOD, FFmpegStream::SeekTime just calls
 			// av_seek_frame. RTSP has no VOD playlist to seek in, keep
 			// catchup="default" there (and let the built-in ffmpeg open it).
-			ext += ' catchup="' + (is_rtsp ? 'default' : 'vod') + '" catchup-days="' + catchup.days +
+			let ctype = (variant == 'ott') ? 'default' : (is_rtsp ? 'default' : 'vod');
+			ext += ' catchup="' + ctype + '" catchup-days="' + catchup.days +
 				'" catchup-source="' + src + '"';
 		}
 		push(lines, ext + ',' + name);
-		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id)) {
+		// #KODIPROP lines are Kodi-specific; OTT ignores them but keep
+		// the OTT variant clean.
+		if (variant != 'ott' && catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id)) {
 			if (is_rtsp) {
 				// built-in ffmpeg opens rtsp:// directly
 				push(lines, '#KODIPROP:inputstream=inputstream.ffmpeg');
@@ -1036,8 +1058,9 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 	}
 	if (count == 0)
 		die('没有可用的组播频道地址');
-	writefile(M3U_PATH + '.tmp', join('\n', lines) + '\n');
-	rename(M3U_PATH + '.tmp', M3U_PATH);
+	let m3u_path = (variant == 'ott') ? M3U_OTT_PATH : M3U_PATH;
+	writefile(m3u_path + '.tmp', join('\n', lines) + '\n');
+	rename(m3u_path + '.tmp', m3u_path);
 	return count;
 }
 
@@ -1134,6 +1157,9 @@ function cmd_fetch() {
 			}
 		}
 		let count = write_m3u(channels, router_ip, port, epg_url, catchup, ordered);
+		// Second copy for OTT Navigator: catchup="default" + its own
+		// date-part template (see OTT_* constants above).
+		write_m3u(channels, router_ip, port, epg_url, catchup, ordered, 'ott');
 		let st = {
 			ok: true,
 			last_attempt: now,
@@ -1149,6 +1175,7 @@ function cmd_fetch() {
 			catchup_days: (catchup != null) ? catchup.days : 0,
 			m3u_path: M3U_PATH,
 			m3u_url: 'http://' + router_ip + ':' + port + '/playlist.m3u',
+			m3u_url_ott: 'http://' + router_ip + ':' + port + '/playlist-ott.m3u',
 			epg_host: portal.auth_host,
 			epg_enabled: cfg.epg_enabled,
 			epg_url: epg_url,
