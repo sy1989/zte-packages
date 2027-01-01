@@ -992,24 +992,42 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential) {
 		group = replace(group, /"/g, "'");
 		let ext = '#EXTINF:-1 tvg-id="' + id + '" tvg-chno="' + no + '" tvg-name="' + name +
 			'" group-title="' + group + '"';
+		let is_rtsp = false;
 		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id)) {
 			let src = '';
-			if (rtsp_catchup(ch.catchup_id))
+			is_rtsp = rtsp_catchup(ch.catchup_id);
+			if (is_rtsp)
 				src = RTSP_CATCHUP_BASE + ch.catchup_id + RTSP_CATCHUP_QUERY;
 			else
 				src = catchup.base + ch.catchup_id + CATCHUP_QUERY;
-			ext += ' catchup="default" catchup-days="' + catchup.days +
+			// HTTP 6060 catchup feeds are ordinary VOD HLS playlists. Use
+			// catchup="vod" so IPTV Simple expands the template itself and
+			// plays the result as a normal VOD stream (no
+			// inputstream.ffmpegdirect "stream_mode=catchup" properties).
+			// The catchup stream mode reopens FFmpeg on every seek
+			// (SeekCatchupStream -> OpenWithFFmpeg) and crashes Kodi on
+			// Windows (0xc0000005 inside inputstream.ffmpegdirect.dll);
+			// as plain VOD, FFmpegStream::SeekTime just calls
+			// av_seek_frame. RTSP has no VOD playlist to seek in, keep
+			// catchup="default" there (and let the built-in ffmpeg open it).
+			ext += ' catchup="' + (is_rtsp ? 'default' : 'vod') + '" catchup-days="' + catchup.days +
 				'" catchup-source="' + src + '"';
 		}
 		push(lines, ext + ',' + name);
-		// Kodi's inputstream.ffmpegdirect crashes (access violation in
-		// SeekCatchupStream -> OpenWithFFmpeg, Windows Kodi 21 + addon 21.3.8)
-		// when seeking a catchup stream. Pin catchup channels to Kodi's
-		// built-in ffmpeg inputstream instead: IPTV Simple still resolves the
-		// catchup URL template itself, and the player then seeks inside the
-		// VOD HLS playlist natively without reopening the ffmpegdirect stream.
-		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id))
-			push(lines, '#KODIPROP:inputstream=inputstream.ffmpeg');
+		if (catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id)) {
+			if (is_rtsp) {
+				// built-in ffmpeg opens rtsp:// directly
+				push(lines, '#KODIPROP:inputstream=inputstream.ffmpeg');
+			}
+			else {
+				// pin to ffmpegdirect (plain VOD mode, not catchup mode):
+				// with useInputstreamAdaptiveforHls=0 IPTV Simple would
+				// otherwise pick the built-in ffmpeg to play the m3u8 VOD,
+				// which cannot demux HLS (no network protocols built in).
+				push(lines, '#KODIPROP:inputstream=inputstream.ffmpegdirect');
+				push(lines, '#KODIPROP:inputstream.ffmpegdirect.manifest_type=hls');
+			}
+		}
 		push(lines, 'http://' + router_ip + ':' + port + '/rtp/' + ch.target);
 		count++;
 	}
