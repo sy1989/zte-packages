@@ -31,11 +31,13 @@ do_fetch() {
 	# Served to clients by uhttpd (EPG) and zte-iptv-msd (M3U); the script
 	# runs with umask 077, so make the published files world-readable.
 	chmod 0644 "$WORKDIR/epg_jiangsu.xml" "$WORKDIR/playlist.m3u" \
-		"$WORKDIR/playlist-ott.m3u" "$WORKDIR/playlist.status.json" 2>/dev/null || true
+		"$WORKDIR/playlist-ott.m3u" "$WORKDIR/playlist-tiv.m3u" \
+		"$WORKDIR/playlist.status.json" 2>/dev/null || true
 	# msd serves /playlist.m3u from a hardcoded whitelist only; publish the
-	# OTT Navigator copy through uhttpd via a /www symlink (same mechanism
-	# as /www/epg_jiangsu.xml).
+	# OTT Navigator / IPTVnator copies through uhttpd via /www symlinks
+	# (same mechanism as /www/epg_jiangsu.xml).
 	ln -sf "$WORKDIR/playlist-ott.m3u" /www/playlist-ott.m3u 2>/dev/null || true
+	ln -sf "$WORKDIR/playlist-tiv.m3u" /www/playlist-tiv.m3u 2>/dev/null || true
 	cleanup_temp
 	trap - EXIT INT TERM
 	return "$rc"

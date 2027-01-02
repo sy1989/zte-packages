@@ -70,6 +70,20 @@ const OTT_UTCEND = '${end-year:-8h}${end-mon:-8h}${end-day:-8h}${end-hour:-8h}${
 const OTT_CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek=' + OTT_UTC + '-' + OTT_UTCEND;
 const OTT_RTSP_CATCHUP_QUERY = '?Playseek=' + OTT_UTC + '-' + OTT_UTCEND;
 const M3U_OTT_PATH = WORKDIR + '/playlist-ott.m3u';
+// IPTVnator (Electron, hls.js) fits neither existing variant: its
+// {utc:YmdHMS} format spec fills DEVICE-LOCAL wall clock (verified in its
+// catchup.utils.ts formatLocalDateTime, "as Kodi does"), and OTT's
+// ${start-year:-8h} does not even match its placeholder pattern (hyphens
+// are outside [A-Za-z]+, passed through verbatim). It does implement the
+// TiviMate/OTT parenthesized templates with a timezone suffix
+// (catchup-paren-template.util.ts), so ${(...)yyyyMMddHHmmss|UTC} yields
+// the UTC wall clock the portal requires. TiviMate understands the same
+// parenthesized syntax. RTSP catchup stays unplayable (hls.js has no
+// rtsp:// support); the RTSP entries keep the OTT template, harmless.
+const TIV_UTC = '${(b)yyyyMMddHHmmss|UTC}';
+const TIV_UTCEND = '${(e)yyyyMMddHHmmss|UTC}';
+const TIV_CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek=' + TIV_UTC + '-' + TIV_UTCEND;
+const M3U_TIV_PATH = WORKDIR + '/playlist-tiv.m3u';
 const RTSP_CATCHUP_IDS = [
 	'01000000000000000000000239595559', // 东方卫视4KHDR
 	'01000000000000000000000237706555', // 北京卫视4KHDR
@@ -1045,6 +1059,9 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential, vari
 			if (variant == 'ott')
 				src = is_rtsp ? (RTSP_CATCHUP_BASE + ch.catchup_id + OTT_RTSP_CATCHUP_QUERY)
 					      : (catchup.base + ch.catchup_id + OTT_CATCHUP_QUERY);
+			else if (variant == 'tiv')
+				src = is_rtsp ? (RTSP_CATCHUP_BASE + ch.catchup_id + OTT_RTSP_CATCHUP_QUERY)
+					      : (catchup.base + ch.catchup_id + TIV_CATCHUP_QUERY);
 			else if (is_rtsp)
 				src = RTSP_CATCHUP_BASE + ch.catchup_id + RTSP_CATCHUP_QUERY;
 			else
@@ -1059,14 +1076,14 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential, vari
 			// as plain VOD, FFmpegStream::SeekTime just calls
 			// av_seek_frame. RTSP has no VOD playlist to seek in, keep
 			// catchup="default" there (and let the built-in ffmpeg open it).
-			let ctype = (variant == 'ott') ? 'default' : (is_rtsp ? 'default' : 'vod');
+			let ctype = (variant != '') ? 'default' : (is_rtsp ? 'default' : 'vod');
 			ext += ' catchup="' + ctype + '" catchup-days="' + catchup.days +
 				'" catchup-source="' + src + '"';
 		}
 		push(lines, ext + ',' + name);
-		// #KODIPROP lines are Kodi-specific; OTT ignores them but keep
-		// the OTT variant clean.
-		if (variant != 'ott' && catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id)) {
+		// #KODIPROP lines are Kodi-specific; OTT/IPTVnator ignore them but
+		// keep the non-Kodi variants clean.
+		if (variant == '' && catchup != null && length(ch.catchup_id || '') && catchup_ok(ch.catchup_id)) {
 			if (is_rtsp) {
 				// built-in ffmpeg opens rtsp:// directly
 				push(lines, '#KODIPROP:inputstream=inputstream.ffmpeg');
@@ -1085,7 +1102,9 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential, vari
 	}
 	if (count == 0)
 		die('没有可用的组播频道地址');
-	let m3u_path = (variant == 'ott') ? M3U_OTT_PATH : M3U_PATH;
+	let m3u_path = (variant == 'ott') ? M3U_OTT_PATH
+		     : (variant == 'tiv') ? M3U_TIV_PATH
+		     : M3U_PATH;
 	writefile(m3u_path + '.tmp', join('\n', lines) + '\n');
 	rename(m3u_path + '.tmp', m3u_path);
 	chmod(m3u_path, 420);
@@ -1188,6 +1207,9 @@ function cmd_fetch() {
 		// Second copy for OTT Navigator: catchup="default" + its own
 		// date-part template (see OTT_* constants above).
 		write_m3u(channels, router_ip, port, epg_url, catchup, ordered, 'ott');
+		// Third copy for IPTVnator / TiviMate: parenthesized template with
+		// |UTC timezone suffix (see TIV_* constants above).
+		write_m3u(channels, router_ip, port, epg_url, catchup, ordered, 'tiv');
 		let st = {
 			ok: true,
 			last_attempt: now,
@@ -1203,7 +1225,8 @@ function cmd_fetch() {
 			catchup_days: (catchup != null) ? catchup.days : 0,
 			m3u_path: M3U_PATH,
 			m3u_url: 'http://' + router_ip + ':' + port + '/playlist.m3u',
-			m3u_url_ott: 'http://' + router_ip + ':' + port + '/playlist-ott.m3u',
+			m3u_url_ott: 'http://' + router_ip + '/playlist-ott.m3u',
+			m3u_url_tiv: 'http://' + router_ip + '/playlist-tiv.m3u',
 			epg_host: portal.auth_host,
 			epg_enabled: cfg.epg_enabled,
 			epg_url: epg_url,

@@ -373,6 +373,8 @@ M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播
 
 **OTT Navigator 专用播放列表（`playlist-ott.m3u`）**：6060 节点只接受 UTC `YmdHMS` 格式的 `Playseek`——unix epoch 返回 400、本地时间返回空/404 子列表（2027-01-01 实测）。OTT Navigator 不解析 IPTV Simple 的 `{utc:YmdHMS}` 格式说明、回落成 `{utc}` epoch，所以直接用 `playlist.m3u` 回看会报 400。因此生成时额外输出一份 OTT 变体：`catchup="default"`（OTT 的类型表里没有 `vod`，`default` = 按 `catchup-source` 原样填变量）+ OTT 1.7.4 的日期部件偏移模板 `${start-year:-8h}${start-mon:-8h}${start-day:-8h}${start-hour:-8h}${start-min:-8h}${start-sec:-8h}-${end-year:-8h}...`（设备时区 CST − 8h = UTC，需要 OTT ≥ 1.7.4），且不带 `#KODIPROP` 行。该文件经 `/www/playlist-ott.m3u` 软链接由 uhttpd 分发（msd 的 `/playlist.m3u` 是硬编码白名单，不服务其它文件名），播放器里填 `http://<路由器IP>/playlist-ott.m3u`，EPG 仍用 `http://<路由器IP>/epg_jiangsu.xml`。RTSP 回看的 7 个 4KHDR 台在 OTT 里需切 VLC 软解码器才有可能播通（UDP RTSP）。
 
+**IPTVnator / TiviMate 专用播放列表（`playlist-tiv.m3u`）**：IPTVnator（Electron + hls.js，读其开源 `catchup.utils.ts` 验证）既不解析 IPTV Simple 的 `{utc:YmdHMS}` 格式说明（它按**设备本地时区**填充，会得到 CST 串，服务器只认 UTC）、也不认 OTT 的 `${start-year:-8h}`（连占位符模式都不匹配、原样透传）。但它实现了 TiviMate/OTT 风格的**括号模板带时区后缀**：`${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}` 恰好输出服务器要的 UTC `YmdHMS` 串。TiviMate 用同一套括号语法，此文件通用。RTSP 回看的 7 个 4KHDR 台在 IPTVnator 里无解（hls.js 不支持 rtsp://），TiviMate 可尝试。经 `/www/playlist-tiv.m3u` 软链接由 uhttpd 分发：`http://<路由器IP>/playlist-tiv.m3u`。
+
 配置（`/etc/config/zte_msd` 的 `main` 段；也可在 LuCI「播放列表获取」页填写）：
 
 | 选项 | 说明 |
