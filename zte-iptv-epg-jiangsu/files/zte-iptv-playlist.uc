@@ -78,11 +78,15 @@ const M3U_OTT_PATH = WORKDIR + '/playlist-ott.m3u';
 // TiviMate/OTT parenthesized templates with a timezone suffix
 // (catchup-paren-template.util.ts), so ${(...)yyyyMMddHHmmss|UTC} yields
 // the UTC wall clock the portal requires. TiviMate understands the same
-// parenthesized syntax. RTSP catchup stays unplayable (hls.js has no
-// rtsp:// support); the RTSP entries keep the OTT template, harmless.
+// parenthesized syntax. RTSP catch-up entries use the same parenthesized
+// UTC template: players with an mpv/ffmpeg backend (IPTVnator Embedded MPV,
+// TiviMate with HW/ffmpeg decoder) can open rtsp:// and need the UTC
+// Playseek string there too; browser-only engines (hls.js) cannot play
+// rtsp:// regardless of template.
 const TIV_UTC = '${(b)yyyyMMddHHmmss|UTC}';
 const TIV_UTCEND = '${(e)yyyyMMddHHmmss|UTC}';
 const TIV_CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek=' + TIV_UTC + '-' + TIV_UTCEND;
+const TIV_RTSP_CATCHUP_QUERY = '?Playseek=' + TIV_UTC + '-' + TIV_UTCEND;
 const M3U_TIV_PATH = WORKDIR + '/playlist-tiv.m3u';
 const RTSP_CATCHUP_IDS = [
 	'01000000000000000000000239595559', // 东方卫视4KHDR
@@ -1065,7 +1069,7 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential, vari
 				src = is_rtsp ? (RTSP_CATCHUP_BASE + ch.catchup_id + OTT_RTSP_CATCHUP_QUERY)
 					      : (catchup.base + ch.catchup_id + OTT_CATCHUP_QUERY);
 			else if (variant == 'tiv')
-				src = is_rtsp ? (RTSP_CATCHUP_BASE + ch.catchup_id + OTT_RTSP_CATCHUP_QUERY)
+				src = is_rtsp ? (RTSP_CATCHUP_BASE + ch.catchup_id + TIV_RTSP_CATCHUP_QUERY)
 					      : (catchup.base + ch.catchup_id + TIV_CATCHUP_QUERY);
 			else if (is_rtsp)
 				src = RTSP_CATCHUP_BASE + ch.catchup_id + RTSP_CATCHUP_QUERY;
