@@ -13,7 +13,7 @@
 // session managed by zte-iptv-ctl (zte_iptv_wan on br-iptv / pon.<vlan>);
 // this package never dials a second IPoE session of its own.
 
-import { popen, readfile, writefile, unlink, rename, stat, mkdir } from 'fs';
+import { popen, readfile, writefile, unlink, rename, stat, mkdir, chmod } from 'fs';
 import { cursor } from 'uci';
 
 const WORKDIR = '/var/run/zte-iptv-msd';
@@ -28,7 +28,18 @@ const DEFAULT_AUTH_HOST = 'itv.jsinfo.net:8298';
 // Jiangsu ITV catch-up (回看) HLS gateway; reachable via the ITV interface
 // (LAN clients are routed there by the zte_iptv_wan policy rules).
 // Full URL: <CATCHUP_BASE><contentid>/index.m3u8?Playtype=1&Playseek=...
-const CATCHUP_BASE = 'http://180.96.165.41:6060/00000002/';
+//
+// The 6060 front gateway creates a NEW session per request and 302s it to a
+// random storage node; the shallow nodes (180.100.58.x) only retain recent
+// hours, so requests for older windows 404 ~50% of the time (measured
+// 2027-01-02: Zhejiang 4KSDR Dec-31 evening hit 58.76/58.77 -> 404,
+// 43.134/43.135 -> 200, correlation perfect). The deep-archive nodes
+// (180.100.43.x) serve every channel over the full retention depth and
+// accept direct sessions (they mint their own IASHttpSessionId), so point
+// the catch-up source straight at one node and skip the flaky front. If
+// the node ever disappears, switch back to the front gateway:
+//   http://180.96.165.41:6060/00000002/
+const CATCHUP_BASE = 'http://180.100.43.135:6610/00000002/';
 const CATCHUP_QUERY = '/index.m3u8?Playtype=1&Playseek={utc:YmdHMS}-{utcend:YmdHMS}';
 // 4K HDR channels: the 6060 HLS catch-up always returns HTTP 404 for their
 // content ids, but the portal timeshift RTSP path
@@ -823,6 +834,9 @@ function fetch_epg(cfg, channels, portal_base, frame_headers, days) {
 	push(lines, '</tv>');
 	writefile(EPG_PATH + '.tmp', join('\n', lines) + '\n');
 	rename(EPG_PATH + '.tmp', EPG_PATH);
+	// The script runs with umask 077 under msd; published files must be
+	// world-readable or uhttpd returns 403 for the /www symlinks.
+	chmod(EPG_PATH, 420);
 	return { program_count: count, channel_count: length(have) };
 }
 
@@ -844,6 +858,7 @@ function get_msd_port() {
 function write_status(st) {
 	writefile(STATUS_PATH + '.tmp', sprintf('%J', st));
 	rename(STATUS_PATH + '.tmp', STATUS_PATH);
+	chmod(STATUS_PATH, 420);
 }
 
 function old_status() {
@@ -1073,6 +1088,7 @@ function write_m3u(channels, router_ip, port, epg_url, catchup, sequential, vari
 	let m3u_path = (variant == 'ott') ? M3U_OTT_PATH : M3U_PATH;
 	writefile(m3u_path + '.tmp', join('\n', lines) + '\n');
 	rename(m3u_path + '.tmp', m3u_path);
+	chmod(m3u_path, 420);
 	return count;
 }
 
