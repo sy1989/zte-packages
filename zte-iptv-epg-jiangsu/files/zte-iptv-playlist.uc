@@ -728,10 +728,15 @@ function fetch_portal(cfg) {
 }
 
 function parse_epg_time(s) {
+	// Returns bare "YYYYMMDDHHMMSS". The XMLTV " +0800" zone suffix is
+	// appended exactly once at the <programme> build site below — adding it
+	// here too produced "… +0800 +0800", which strict parsers (IPTVnator
+	// saxes parser) reject as an invalid date and silently drop ALL
+	// programmes for every channel (verified 2027-01-02).
 	let m = match(trim(s || ''), /^([0-9]{4})\.([0-9]{2})\.([0-9]{2})\s+([0-9]{2}):([0-9]{2}):([0-9]{2})$/);
 	if (!m)
 		return '';
-	return m[1] + m[2] + m[3] + m[4] + m[5] + m[6] + ' +0800';
+	return m[1] + m[2] + m[3] + m[4] + m[5] + m[6];
 }
 
 // Portal channels whose own prevue_list.jsp query returns no programmes on
