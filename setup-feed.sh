@@ -1,5 +1,5 @@
 #!/bin/sh
-# setup-feed.sh - 在 OpenWrt / ImmortalWrt SDK 根目录执行，把本仓库的七个包
+# setup-feed.sh - 在 OpenWrt / ImmortalWrt SDK 根目录执行，把本仓库的八个包
 # 确定性地接入构建树，避免官方 feed 的同名包（openconnect / gnutls / easycwmp）抢先被选中。
 #
 # 用法（在 SDK 根目录）：
@@ -10,7 +10,7 @@
 # 做三件事（可重复执行，幂等）：
 #   1. 在 feeds.conf 顶部注册 src-link zte（已存在则改写路径，不重复添加）；
 #   2. 清掉已装的同名包符号链接（关键：install_src 见 installed 标志会直接跳过）；
-#   3. update + 用 -p zte 显式安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml / luci-app-zte-tr069；
+#   3. update + 用 -p zte 显式安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml / luci-app-zte-tr069 / zte-iptv-epg-jiangsu；
 # 最后做 PASS/FAIL 验证：符号链接指向本仓库、版本/补丁/后端选项正确。
 #
 # 注意：本仓库不再收录 openssl。libopenssl 由主树 package/libs/openssl 提供
@@ -26,7 +26,7 @@ ZTE_REPO=$(cd "$(dirname "$0")" && pwd)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 [ -f ./scripts/feeds ] || fail "请在 SDK 根目录执行（当前目录没有 scripts/feeds）"
-for d in openconnect gnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069; do
+for d in openconnect gnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069 zte-iptv-epg-jiangsu; do
 	[ -d "$ZTE_REPO/$d" ] || fail "$ZTE_REPO 不是完整的 zte-packages（缺 $d/）"
 done
 
@@ -46,12 +46,12 @@ echo "[1/3] feeds.conf 首行: $(head -1 "$CONF")"
 
 # ---- 2. 清掉已装的同名包 ----
 # installed 标志为 1 时 install_src() 直接 return，必须先卸载再装。
-./scripts/feeds uninstall openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069 >/dev/null 2>&1 || true
-rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnutls package/feeds/*/easycwmp package/feeds/*/luci-app-easycwmp package/feeds/*/libmicroxml package/feeds/*/luci-app-zte-tr069 2>/dev/null || true
+./scripts/feeds uninstall openconnect libgnutls easycwmp luci-app-easycwmp libmicroxml luci-app-zte-tr069 zte-iptv-epg-jiangsu >/dev/null 2>&1 || true
+rm -f package/feeds/*/openconnect package/feeds/*/gnutls package/feeds/*/libgnutls package/feeds/*/easycwmp package/feeds/*/luci-app-easycwmp package/feeds/*/libmicroxml package/feeds/*/luci-app-zte-tr069 package/feeds/*/zte-iptv-epg-jiangsu 2>/dev/null || true
 # 过时的 tmp/info/.packageinfo-<name> 会让 is_core_src() 误判同名包为 core
 # （例如之前手动复制过 package/openconnect 的 SDK），install 直接被拒；
 # 删掉强制 prepare-tmpinfo 重新生成。
-rm -f tmp/info/.packageinfo-openconnect tmp/info/.packageinfo-gnutls tmp/info/.packageinfo-easycwmp tmp/info/.packageinfo-luci-app-easycwmp tmp/info/.packageinfo-libmicroxml tmp/info/.packageinfo-luci-app-zte-tr069 2>/dev/null || true
+rm -f tmp/info/.packageinfo-openconnect tmp/info/.packageinfo-gnutls tmp/info/.packageinfo-easycwmp tmp/info/.packageinfo-luci-app-easycwmp tmp/info/.packageinfo-libmicroxml tmp/info/.packageinfo-luci-app-zte-tr069 tmp/info/.packageinfo-zte-iptv-epg-jiangsu 2>/dev/null || true
 [ -d tmp/info ] && make prepare-tmpinfo OPENWRT_BUILD= >/dev/null 2>&1 || true
 echo "[2/3] 已清除同名包旧链接与过时元数据"
 
@@ -63,7 +63,8 @@ echo "[2/3] 已清除同名包旧链接与过时元数据"
 ./scripts/feeds install -p zte luci-app-easycwmp
 ./scripts/feeds install -p zte libmicroxml
 ./scripts/feeds install -p zte luci-app-zte-tr069
-echo "[3/3] 已从 zte feed 安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml / luci-app-zte-tr069"
+./scripts/feeds install -p zte zte-iptv-epg-jiangsu
+echo "[3/3] 已从 zte feed 安装 openconnect / libgnutls / easycwmp / luci-app-easycwmp / libmicroxml / luci-app-zte-tr069 / zte-iptv-epg-jiangsu"
 
 # ---- 验证 ----
 echo
@@ -91,6 +92,8 @@ check "libmicroxml 来自本仓库" \
 	"[ \"\$(readlink -f package/feeds/zte/libmicroxml 2>/dev/null)\" = \"$ZTE_REPO/libmicroxml\" ]"
 check "luci-app-zte-tr069 来自本仓库" \
 	"[ \"\$(readlink -f package/feeds/zte/luci-app-zte-tr069 2>/dev/null)\" = \"$ZTE_REPO/luci-app-zte-tr069\" ]"
+check "zte-iptv-epg-jiangsu 来自本仓库" \
+	"[ \"\$(readlink -f package/feeds/zte/zte-iptv-epg-jiangsu 2>/dev/null)\" = \"$ZTE_REPO/zte-iptv-epg-jiangsu\" ]"
 
 # 不能有官方 feed 的同名链接残留
 check "无官方 openconnect 链接" \
@@ -147,6 +150,9 @@ check "TR069 运营商私有参数模板与隔离" \
 	"[ -f package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/vendor-params.json ] && grep -q '\"isp_profiles\"' package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/vendor-params.json && grep -q '\"recommended\": 1' package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/vendor-params.json && grep -q '\"isp_code\"' package/feeds/zte/luci-app-zte-tr069/root/usr/share/zte-tr069/presets.json && grep -q 'isp_code' package/feeds/zte/luci-app-zte-tr069/root/etc/config/tr069 && grep -q 'tr069.main.isp_code' package/feeds/zte/easycwmp/files/zte-vendor && grep -q 'isp_code' package/feeds/zte/easycwmp/files/zte-tr069-apply.c && grep -q 'current_isp' package/feeds/zte/luci-app-zte-tr069/root/usr/sbin/zte-tr069-ctl && grep -q 'setVendorTemplateUci' package/feeds/zte/luci-app-zte-tr069/htdocs/luci-static/resources/view/zte-tr069/main.js"
 
 # 关键补丁都在
+check "江苏电信 IPTV 播放列表/EPG 包完整" \
+	"[ -f package/feeds/zte/zte-iptv-epg-jiangsu/files/gbk2uni.bin ] && grep -q 'gbk2uni.bin' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile && grep -q 'playlist_epg_enabled' package/feeds/zte/zte-iptv-epg-jiangsu/files/zte-iptv-playlist.uc && grep -q 'catchup-source' package/feeds/zte/zte-iptv-epg-jiangsu/files/zte-iptv-playlist.uc && grep -q 'extra-channels.txt' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile && [ -f package/feeds/zte/zte-iptv-epg-jiangsu/files/extra-channels.txt ] && grep -q 'channel-order.txt' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile && [ -f package/feeds/zte/zte-iptv-epg-jiangsu/files/channel-order.txt ] && grep -q 'CONFLICTS:=zte-iptv-epg-shanghai' package/feeds/zte/zte-iptv-epg-jiangsu/Makefile"
+
 check "gnutls keyhook 补丁" \
 	"[ -f package/feeds/zte/gnutls/patches/100-zxsec-key-hook.patch ]"
 check "gnutls TLS1.3 keyhook 补丁" \
@@ -192,7 +198,7 @@ fi
 
 echo
 if [ "$rc" -eq 0 ]; then
-	echo "全部 PASS：七个包已正确接入，可以 make menuconfig 了。"
+	echo "全部 PASS：八个包已正确接入，可以 make menuconfig 了。"
 else
 	echo "有 FAIL 项，请检查 feeds.conf 与 package/feeds/zte/ 下的链接。" >&2
 fi

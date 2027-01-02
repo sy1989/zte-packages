@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# First-install defaults for zte-iptv-epg-jiangsu.
+# Only fills options that are still missing; it never touches existing
+# user/credential values.
+
+[ -f /etc/config/zte_msd ] || exit 0
+
+host="$(uci -q get zte_msd.main.playlist_auth_host 2>/dev/null || true)"
+if [ -z "$host" ]; then
+	uci -q set zte_msd.main.playlist_auth_host='itv.jsinfo.net:8298'
+fi
+uci -q get zte_msd.main.playlist_interval >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_interval='3600'
+uci -q get zte_msd.main.playlist_epg_enabled >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_epg_enabled='1'
+uci -q get zte_msd.main.playlist_extra_enabled >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_extra_enabled='1'
+uci -q get zte_msd.main.playlist_order_enabled >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_order_enabled='1'
+uci -q get zte_msd.main.playlist_catchup_enabled >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_catchup_enabled='1'
+uci -q get zte_msd.main.playlist_catchup_days >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_catchup_days='3'
+uci -q get zte_msd.main.playlist_epg_days >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_epg_days='3'
+uci -q get zte_msd.main.playlist_epg_interval >/dev/null 2>&1 || \
+	uci -q set zte_msd.main.playlist_epg_interval='21600'
+uci -q commit zte_msd 2>/dev/null || true
+exit 0

@@ -1,0 +1,114 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Jiangsu Telecom IPTV playlist / EPG fetcher supervisor for zte-iptv-msd
+# (optional zte-iptv-epg-jiangsu extension package).
+#
+# The fetcher reuses the router-side ITV IPoE session already established by
+# zte-iptv-ctl (zte_iptv_wan on br-iptv / pon.<vlan>) and never creates a
+# second IPoE session or a temporary macvlan interface.
+
+WORKDIR="/var/run/zte-iptv-msd"
+LOCK="$WORKDIR/playlist.lock"
+UCODE="/usr/libexec/zte-iptv-playlist.uc"
+
+umask 077
+
+uc_run() {
+	ucode "$UCODE" "$@"
+}
+
+cleanup_temp() {
+	rm -f "$WORKDIR/.playlist.http.body" "$WORKDIR/.playlist.http.hdr" \
+		"$WORKDIR/.playlist.cookies" "$WORKDIR/playlist.m3u.tmp" \
+		"$WORKDIR/playlist.status.json.tmp" "$WORKDIR/epg_jiangsu.xml.tmp" 2>/dev/null || true
+}
+
+do_fetch() {
+	mkdir -p "$WORKDIR"
+	trap 'cleanup_temp' EXIT INT TERM
+	ucode "$UCODE" fetch
+	local rc=$?
+	# Served to clients by uhttpd (EPG) and zte-iptv-msd (M3U); the script
+	# runs with umask 077, so make the published files world-readable.
+	chmod 0644 "$WORKDIR/epg_jiangsu.xml" "$WORKDIR/playlist.m3u" \
+		"$WORKDIR/playlist-ott.m3u" "$WORKDIR/playlist-tiv.m3u" \
+		"$WORKDIR/playlist.status.json" 2>/dev/null || true
+	# msd serves /playlist.m3u from a hardcoded whitelist only; publish the
+	# OTT Navigator / IPTVnator copies through uhttpd via /www symlinks
+	# (same mechanism as /www/epg_jiangsu.xml).
+	ln -sf "$WORKDIR/playlist-ott.m3u" /www/playlist-ott.m3u 2>/dev/null || true
+	ln -sf "$WORKDIR/playlist-tiv.m3u" /www/playlist-tiv.m3u 2>/dev/null || true
+	cleanup_temp
+	trap - EXIT INT TERM
+	return "$rc"
+}
+
+run_locked() {
+	(
+		flock 9 || exit 1
+		do_fetch
+	) 9>"$LOCK"
+}
+
+cmd_daemon() {
+	local next=0 interval=3600 now rem enabled
+	mkdir -p "$WORKDIR"
+	while :; do
+		enabled="$(uci -q get zte_msd.main.playlist_enabled 2>/dev/null || echo 0)"
+		if [ "$enabled" != "1" ]; then
+			sleep 30
+			continue
+		fi
+		interval="$(uci -q get zte_msd.main.playlist_interval 2>/dev/null || echo 3600)"
+		case "$interval" in
+			''|*[!0-9]*) interval=3600 ;;
+		esac
+		if [ "$interval" -gt 0 ] && [ "$interval" -lt 60 ]; then
+			interval=60
+		fi
+		# 0 means manual refresh only: the daemon never fetches on its own.
+		if [ "$interval" -le 0 ]; then
+			next=0
+			sleep 30
+			continue
+		fi
+		now="$(date +%s)"
+		[ "$next" -gt 0 ] || next="$now"
+		if [ "$now" -ge "$next" ]; then
+			if run_locked; then
+				next=$(( $(date +%s) + interval ))
+			else
+				next=$(( $(date +%s) + 60 ))
+			fi
+		fi
+		now="$(date +%s)"
+		rem=$((next - now))
+		[ "$rem" -gt 30 ] && rem=30
+		[ "$rem" -lt 5 ] && rem=5
+		sleep "$rem"
+	done
+}
+
+case "${1:-refresh}" in
+	refresh)
+		mkdir -p "$WORKDIR"
+		run_locked
+		;;
+	daemon)
+		cmd_daemon
+		;;
+	cleanup)
+		cleanup_temp
+		rm -f "$LOCK" 2>/dev/null || true
+		;;
+	status)
+		uc_run status
+		;;
+	last-error)
+		uc_run last-error
+		;;
+	*)
+		echo "Usage: $0 {refresh|daemon|cleanup|status|last-error}" >&2
+		exit 2
+		;;
+esac

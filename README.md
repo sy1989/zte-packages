@@ -11,6 +11,7 @@ ZTE SG350H（ZX279133）安全引擎（ZXSEC）相关的 OpenWrt 软件包，按
 | `luci-app-easycwmp/` | `luci-app-easycwmp` | LuCI 页面「服务 → EasyCwmp (TR-069)」：ACS 地址/账号、周期上报、设备信息、服务状态与启停；依赖 `easycwmp`。 |
 | `libmicroxml/` | `libmicroxml` | easycwmp 依赖的小型 XML 库（pivasoftware/microxml，锁 2015-03-18 commit）。官方 `libmicroxml.tar.gz` feed 已下线，本包从 GitHub 定点拉取补上。 |
 | `luci-app-zte-tr069/` | `luci-app-zte-tr069` | TR069 专用管理通道（进程级隔离）：建 VLAN 子接口 + 独立路由表，`ip rule uidrange` 把 easycwmpd 的全部流量锁进 VLAN；ACS 域名用 TR069 DNS 解析成 IP 后写回，零 DNS 查询、不碰 dnsmasq。内置含原厂默认账号密码的运营商/省份预设表。LuCI「网络 → TR069 管理通道」。 |
+| `zte-iptv-epg-jiangsu/` | `zte-iptv-epg-jiangsu` | 江苏电信 IPTV 扩展：复用路由器现有的 ITV IPoE 会话（`br-iptv` / `pon.<vlan>`），在路由器上复现机顶盒 Portal 认证链（`CTCGetAuthInfo` + 3DES → `/uploadAuthInfo` → `getServiceList` → `frameset_builder` → `prevue_list`），生成官方频道 `playlist.m3u` 与 XMLTV 节目单（内置 GBK→UTF-8 解码），供 `zte-iptv-msd` 的 4022 端口分发及 mpegts.js 网页播放。与提供同名 `/usr/libexec/zte-iptv-playlist*` 路径的其它 IPTV EPG 扩展包互斥（`CONFLICTS`）。 |
 
 > openconnect 的 `DEPENDS` 里有 `+vpnc-scripts`（提供 `/lib/netifd/vpnc-script`），这个包来自官方 packages feed，本仓库不收录。
 >
@@ -57,7 +58,7 @@ luci-app-openconnect/
     └── usr/share/{luci/menu.d,rpcd/acl.d}/luci-app-openconnect.json
 ```
 
-七个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
+八个包目录各自带 `Makefile`，仓库根目录不需要额外 Makefile（OpenWrt feed 只要求包目录里有 Makefile，扫描深度 5 层）。
 
 `easycwmp/` 结构（基于官方 `easycwmp-openwrt-1.8.6-1.tar.gz`）：
 ```
@@ -326,6 +327,96 @@ NPU 被其他用途占用时驱动返回 `EBUSY`（inflight 满 / slot 用尽 / 
 
 另外，`SUBMIT_BATCH` 成功后会校验 `sb.done == count`。驱动只在整体成功时
 写 `done`，若出现部分完成，未处理项的 `status` 还是旧值，不能当成功。
+
+## 江苏电信 IPTV（zte-iptv-epg-jiangsu）
+
+把江苏电信（实测盐城）ITV 机顶盒的 Portal 认证与 EPG 搬到路由器上，输出与 `zte-iptv-msd` 对接的播放列表和节目单：
+
+```
+zte-iptv-epg-jiangsu/
+├── Makefile                             # 与其它 IPTV EPG 包互斥；装脚本、ucode、播放器、GBK 表
+└── files/
+    ├── zte-iptv-playlist                # 守护/刷新/清理脚本（flock；refresh|daemon|cleanup|status|last-error）
+    ├── zte-iptv-playlist.uc             # Portal 认证 + 频道表 + EPG（curl + openssl-util，无 Python）
+    ├── 90-zte-iptv-epg-jiangsu          # uci-defaults：设置默认认证服务器与 EPG 选项
+    ├── gbk2uni.bin                      # GBK→Unicode 表（47.9 KB，musl iconv 没有 GBK）
+    ├── extra-channels.txt               # 补充频道表（Portal 没下发的 4K SDR/HDR，见下）
+    ├── channel-order.txt                # 频道排序与分组表（参照盐城电信ITV.m3u8，见下）
+    ├── player.html / mpegts.min.js / mpegts.LICENSE
+```
+
+**它是「透传」而不自己拨号。** 这里说的 IPTV 透传是指：路由器不参与 IPTV 业务本身——光猫把 ITV VLAN（如 `pon.43`，组播 VLAN 40）透传给机顶盒（`lan2`），由机顶盒用自己的 MAC 发 IPoE、拿地址和组播权限，路由器只做二层桥接或由 `zte_iptv_wan` 旁路拿到 ITV 内网地址。本包只使用已存在的 ITV IPoE 内网地址（`--interface` 指定 `br-iptv` / `pon.<vlan>`）去访问 Portal，**不会**建立第二个 IPoE 会话，也不改动默认路由（主表默认路由仍走普通 WAN；ITV 侧由 `ip rule` + 独立路由表分流）。这与 `ipoe_route`（路由+NAT）、`omcproxy`、MSD 组播转单播、`bridge_router_ipoe=1` 等模式是不同层面的方案。
+
+Portal 认证链（`zte-iptv-playlist.uc`）：
+
+1. `GET http://itv.jsinfo.net:8298/auth?UserID=<账号>&Action=Login&Mode=MENU` 取 `CTCGetAuthInfo(...)`；
+2. `Authenticator` = `3DES-EDE-ECB( RAND$AuthInfo$UserID$STBID$ITV_IP$MAC$$CTC )`（key = 密码右补 `0` 到 24 字节，输出大写 hex）；
+3. `POST /uploadAuthInfo`（`AccessMethod=dhcp`）拿 `UserToken` / `EPGDomain` / `UserGroupNMB`；
+4. `getServiceList` → EPG `index.jsp` → 负载均衡页（下发 `JSESSIONID` + `X-Frame-SessionID`）→ `funcportalauth.jsp` → `frameset_judger.jsp` → `frameset_builder.jsp`，解析 212 个频道（`ChannelID` / `ChannelName` / `ChannelURL=igmp://...` / `mixNo`）；
+5. `prevue_list.jsp?channelcode=<ChannelID>&dateindex=<-1..8>` 拉节目单，响应是 **GBK**，用内置 `gbk2uni.bin` 解码后写 XMLTV `<tv>`（`dateindex` -1 为明天、0 为今天、1..8 为昨天到 8 天前；程序抓 `-1..(playlist_epg_days-1)`，默认 3 即明天 + 今天 + 昨天 + 前天，共 4 天；实测 `-1` 返回 `isFuture=1` 的明天节目，`-2` 及以下为空，服务器只提供明天 1 天未来节目单）。
+
+M3U 里频道地址写的是 `http://<路由器 LAN IP>:<msd 端口>/rtp/<组播地址:端口>`，由 `zte-iptv-msd` 4022 转为 HTTP 流；EPG 写到 `/var/run/zte-iptv-msd/epg_jiangsu.xml`，`/www/epg_jiangsu.xml` 软链向它，M3U 头 `x-tvg-url` 指向该地址。守护进程只在 `zte_msd.main.playlist_enabled=1` 时被 `/etc/init.d/zte-iptv-msd` 拉起，EPG 只在从未成功、距上次成功超过 `playlist_epg_interval` 秒或文件丢失时重拉（1 天节目实测约 2~4 分钟；通道表与 M3U 本身约 2 秒）。
+
+**4K 频道节目单借用**：2027-01-01 实测江苏 EPG 服务器对除江苏卫视外的 4K HDR/SDR 频道（东方/北京/浙江/四川/湖南/山东/广东/深圳，含 `北京卫视4K`）自身查询一律返回空，`prevue_list.jsp` 拿不到节目。ucode 里用 `EPG_BORROW_NAMES` 把这些频道映射到同台有节目单的 HD 频道（如 `东方卫视4KHDR` → `东方卫视HD`），`fetch_epg` 先查自身，0 条时改用 HD 频道的 `channelcode`/`mixNo` 再查，但节目仍写在 4K 频道自己的 XMLTV id 下。这样 Kodi 等播放器的 4K 频道就有节目单，回看菜单（依赖 EPG 节目）也能点出节目；江苏卫视4KHDR/4KSDR 自身有节目单，不走借用。修复后 EPG 从 147 频道/15595 条变为 163 频道/17536 条。
+
+**补充频道（`extra-channels.txt`）**：盐城账号的 Portal 频道表（212 个）里 4K 专区只有 CCTV16 / 江苏 / 北京 / 广东 / 深圳 / 浙江 / 四川 / 湖南 / 东方 / 山东，缺天津、江西、贵州、辽宁、重庆这 5 个省的 4K SDR/HDR，以及 `4K跨年直播1`；这些组播频道在现网实测可正常播放。因此包内附带一份 `extra-channels.txt`（安装到 `/usr/share/zte-iptv-msd/`，格式 `频道号|频道名|组播地址:端口|EPG/回看来源`），生成 `playlist.m3u` 时追加到 Portal 频道之后（共 223 个频道），组播地址与 Portal 列表重复的自动跳过，不参与 Portal 认证与 EPG 拉取（没有 ChannelID）。第 4 列填 Portal 已有频道的 ID 或频道名（内置文件填的是 `天津卫视HD` 这类 HD 频道），生成 M3U 时把该频道的 `tvg-id` 和回看 ID 借给补充频道，从而显示同台 SDR/HD 版本的节目单、且回看可播（回看内容为 HD 版）；`4K跨年直播1` 留空，无节目单/回看。要增删频道：把 `extra-channels.txt` 复制到 `/etc/zte-iptv-msd/extra-channels.txt` 再改，该文件存在时以它为准（替代内置文件）；`playlist_extra_enabled=0` 可整体关闭补充。
+
+**频道排序与分组（`channel-order.txt`）**：包内附带一份按盐城电信 ITV 参考列表（`盐城电信ITV.m3u8`）顺序和分组整理的 `channel-order.txt`（安装到 `/usr/share/zte-iptv-msd/`，每行 `组播地址:端口|分组名`，`#` 后是频道名注释）：央视 → 4K专区HDR（14 个 4KHDR 台）→ 4K专区SDR（`江苏IPTV4KSDR` + 各台与 4KHDR 同名的 14 个 4KSDR + `4K跨年直播1/2`，共 17 个，重复的 4KSDR 不再单独放在末尾）→ 卫视（20 个纯 HD 台）→ 江苏本地 → 盐城本地 → 无锡本地 → 上海频道 → 特色 → 限免 → 数字付费 → 广播电台 → 低版本HD（与 4K 专区同台的 14 个 HD 及备播源）。生成 `playlist.m3u` 时，表内列出的频道按该顺序排在前面（同地址多条目如 `开机直播专用` 与 CCTV1 共用码流时只排第一个，其余留到末尾），`group-title` 用表里的分组名（Kodi PVR 会据此显示多个频道组），未列出的 Portal 频道保持原顺序排在后面且 `group-title="IPTV"`；排序生效时 `tvg-chno` 会按新顺序从 1 重新连续编号，保证 Kodi 等按频道号排序的播放器也按参考列表顺序显示。要自定义：把 `channel-order.txt` 复制到 `/etc/zte-iptv-msd/channel-order.txt` 再改（分组名可留空，留空则该频道回落 `IPTV` 组），该文件存在时以它为准（替代内置文件）；`playlist_order_enabled=0` 可关闭排序与分组（恢复 Portal 原顺序、原频道号、统一 `IPTV` 组）。参考列表里但 Portal 未下发的 11 个频道（4 个低版本备播源 `CCTV-1 综合 #1`/`CCTV-5 体育 #2`/`CCTV-13 新闻 #1`/`江苏卫视 #1` + 7 个常州/无锡/金坛/第一财经本地台）不影响排序，等它们通过 `extra-channels.txt` 加进来后会自动落到对应位置。
+
+**回看（catchup）**：`frameset_builder.jsp` 的每条 `Channel` 配置里带 `ChannelSDP`（`igmp://...|rtsp://180.100.72.210:554/<type>/<contentid>?AuthInfo=...` 时移地址），其中 32 位 `contentid` 同时是回看服务器 `180.96.165.41:6060` 的 ID。生成 M3U 时给每个有 `contentid` 的频道写 `catchup="default" catchup-days="3" catchup-source="http://180.96.165.41:6060/00000002/<contentid>/index.m3u8?Playtype=1&Playseek={utc:YmdHMS}-{utcend:YmdHMS}"`（与 ZWRT 自带 `kodi.m3u` 格式一致，适配 TiviMate/Kodi 等支持 catchup 的播放器；内置网页播放器仍是 mpegts.js 直播，不支持回看）。实测 212 个 Portal 频道里约 180 个有回看内容（广播、限免、多机位、购物等会 404，属回看服务器本身未收录）；没有任何回看的 2 个 contentid（广东/深圳 4KHDR，6060 全时段 404 且 RTSP 时移也 562 超时）写在 ucode 的 `NO_CATCHUP_IDS` 里不输出 `catchup-source`——Kodi 若开了「回放 → 把 EPG 节目当直播播放（时移）」，直播会全部改走回看地址，这些 404 频道就会一打开就退出，去掉后直播自动回落到组播直连。7 个 4KHDR 台（四川/东方/北京/山东/江苏/浙江/湖南）的 6060 回看同样 404，但它们的时移 RTSP 路径带 `Playseek` 可直接回看（见下）。LAN 客户端到 `180.96.x` / `180.100.x` 已有 `ip rule 150 to 180.96.0.0/12 lookup 108` 走 ITV 路由，可直接访问回看地址（源地址经路由 NAT 为 `zte_iptv_wan` 的 ITV 地址）。
+
+**Kodi 拖动回看进度条崩溃（`inputstream.ffmpegdirect` 的 catchup seek）**：在商店版 Kodi 21.2 + `inputstream.ffmpegdirect` 21.3.8、官方桌面版 Kodi 21.3 + 同一 addon 上都复现：回看频道走 IPTV Simple 的 `catchup="default"` 时，IPTV Simple 把回看交给 ffmpegdirect 的 `stream_mode=catchup`，拖动进度条触发 `FFmpegCatchupStream::SeekCatchupStream` → `OpenWithFFmpeg` 重新打开流，进程在 `inputstream.ffmpegdirect.dll` 内以 `0xc0000005`（偏移 0xcf2b4d）崩溃退出（事件查看器 Application Error 1000，日志停在 `Seek to catchup` / `OpenWithFFmpeg - IO handled by FFmpeg's AVFormat` 之后）。网上同类反馈：`xbmc/inputstream.ffmpegdirect#367`（timeshift 后退崩溃）、`#385`（webOS 上 catchup seek 在 GetUpdatedCatchupUrl 之后 SIGABRT，Windows 正常）、论坛 tid=379027 / 366603（catchup seek 后冻结/跳回直播/卡死），未见 Windows 完全相同的崩溃，但都是 ffmpegdirect catchup seek 这条路径。**规避（2027-01-01，VOD 模式）**：HTTP 6060 回看本身就是带 `#EXT-X-ENDLIST` 的普通 VOD HLS，M3U 写 `catchup="vod"`，IPTV Simple 自己把 `catchup-source` 模板展开成完整 URL、不带任何 `stream_mode=catchup` 属性，再配 `#KODIPROP:inputstream=inputstream.ffmpegdirect` + `#KODIPROP:inputstream.ffmpegdirect.manifest_type=hls` 固定用 ffmpegdirect 的普通 `FFmpegStream`（不是 `FFmpegCatchupStream`）播放；拖动进度条走 `FFmpegStream::SeekTime` → `av_seek_frame`，不再经过会崩的 reopen 逻辑。7 个走 RTSP 回看的 4KHDR 频道没有 VOD 播放列表可 seek，保持 `catchup="default"` + `#KODIPROP:inputstream=inputstream.ffmpeg`（Kodi 内置 ffmpeg 直连 `rtsp://`）。Kodi 侧对应设置：`useInputstreamAdaptiveforHls=false`、`catchupPlayEpgAsLive=false`、`catchupCorrection=8`，并把 `catchupWatchEpgBeginBufferMins` / `catchupWatchEpgEndBufferMins` 设为 0（VOD 模式下这两个缓冲会用 `{utc}` 把 Playseek 起点提前、终点推后）。注意 6060 前置机每次请求新建会话并 302 到**随机存储节点**，浅归档节点（`180.100.58.x`）只保留最近数小时录制，取旧时段约一半概率 404（2027-01-02 实测：浙江 4KSDR 12-31 晚窗口落 `58.76/.77` 必 404、落 `43.134/.135` 必 200，会话本身跨节点通用，纯属落点差异）；拖动回看进度条会重新填充 `Playseek` 新建会话，最容易触发。**修复**：`CATCHUP_BASE` 直连深归档节点 `http://180.100.43.135:6610/00000002/`（该节点覆盖全部频道全时段、自建 `IASHttpSessionId` 会话），若该节点失效改回前置机 `http://180.96.165.41:6060/00000002/`。
+
+**4K HDR 的 RTSP 回看**：上述 7 个 4KHDR 台写在 ucode 的 `RTSP_CATCHUP_IDS` 里，生成 M3U 时改写成 `catchup-source="rtsp://180.100.72.210:554/00000001/<videoid>?Playseek={utc:YmdHMS}-{utcend:YmdHMS}"`（`videoid` 即 `ChannelSDP` 里的 32 位 id，与 HTTP 回看同一个 id，只是路径类型为 `00000001`）。2027-01-01 实测：去掉 `AuthInfo`/`usercode`/`stbid` 等参数只留 `Playseek` 即可免鉴权回看，返回 HEVC 3840×2160，时间窗生效（30 分钟窗口 `duration=1800`，不同 `Playseek` 返回对应时段，未来时间 562 失败）；**RTSP 只通 UDP，TCP 不通**，播放器需能选 UDP 传输（如 ffmpeg/Kodi 的 `rtsp_transport=udp`），否则会连接超时。Kodi PVR IPTV Simple 的回放修正仍需设 `8.0` 小时（`{utc}` 为 UTC）。实测 `Playseek` 与 HTTP 6060 一样按 **UTC** 解释（`Playseek=20261231040000` 抽到的是北京时间 12:00 的节目，不是凌晨 4 点）。RTSP 回看是 **1x 实时推送**（不能像 HTTP HLS 那样多线程加速），同一账号同一时刻只容忍一个 TSTV 回看会话：同时开两路时后开的一路约 2 秒内就报 `Invalid data` 断开，所以不能用并发来加快导出。
+
+**4K 频道回看情况（2027-01-01 实测）**：原生 4K 频道的回看是真 4K（CCTV4K / CCTV16 4KSDR / `4K` / 江苏卫视4KSDR 等回看片段为 HEVC 3840×2160）；9 个 4KHDR 台里 7 个（四川/东方/北京/山东/江苏/浙江/湖南）6060 HTTP 回看全时段 404，但可用 RTSP `Playseek` 回看并返回 4K HEVC（见上段）；广东/深圳 4KHDR 的 HTTP 与 RTSP 都无回看；浙江/湖南 4KSDR 等个别节目 404 属回看服务器漏收录，其余时段可回看；`4K跨年直播2` 的回看是标清（720×576）；补充的 5 省 4KHDR/4KSDR（天津/江西/贵州/辽宁/重庆）借的是对应 HD 频道的 `catchup-source`，回看实际为 1080p H.264 高清源，不是 4K 画面。
+
+**OTT Navigator 专用播放列表（`playlist-ott.m3u`）**：6060 节点只接受 UTC `YmdHMS` 格式的 `Playseek`——unix epoch 返回 400、本地时间返回空/404 子列表（2027-01-01 实测）。OTT Navigator 不解析 IPTV Simple 的 `{utc:YmdHMS}` 格式说明、回落成 `{utc}` epoch，所以直接用 `playlist.m3u` 回看会报 400。因此生成时额外输出一份 OTT 变体：`catchup="default"`（OTT 的类型表里没有 `vod`，`default` = 按 `catchup-source` 原样填变量）+ OTT 1.7.4 的日期部件偏移模板 `${start-year:-8h}${start-mon:-8h}${start-day:-8h}${start-hour:-8h}${start-min:-8h}${start-sec:-8h}-${end-year:-8h}...`（设备时区 CST − 8h = UTC，需要 OTT ≥ 1.7.4），且不带 `#KODIPROP` 行。该文件经 `/www/playlist-ott.m3u` 软链接由 uhttpd 分发（msd 的 `/playlist.m3u` 是硬编码白名单，不服务其它文件名），播放器里填 `http://<路由器IP>/playlist-ott.m3u`，EPG 仍用 `http://<路由器IP>/epg_jiangsu.xml`。RTSP 回看的 7 个 4KHDR 台在 OTT 里需切 VLC 软解码器才有可能播通（UDP RTSP）。
+
+**IPTVnator / TiviMate 专用播放列表（`playlist-tiv.m3u`）**：IPTVnator（Electron + hls.js，读其开源 `catchup.utils.ts` 验证）既不解析 IPTV Simple 的 `{utc:YmdHMS}` 格式说明（它按**设备本地时区**填充，会得到 CST 串，服务器只认 UTC）、也不认 OTT 的 `${start-year:-8h}`（连占位符模式都不匹配、原样透传）。但它实现了 TiviMate/OTT 风格的**括号模板带时区后缀**：`${(b)yyyyMMddHHmmss|UTC}-${(e)yyyyMMddHHmmss|UTC}` 恰好输出服务器要的 UTC `YmdHMS` 串。TiviMate 用同一套括号语法，此文件通用。RTSP 回看的 7 个 4KHDR 台在 IPTVnator 里无解（hls.js 不支持 rtsp://），TiviMate 可尝试。经 `/www/playlist-tiv.m3u` 软链接由 uhttpd 分发：`http://<路由器IP>/playlist-tiv.m3u`。
+
+配置（`/etc/config/zte_msd` 的 `main` 段；也可在 LuCI「播放列表获取」页填写）：
+
+| 选项 | 说明 |
+|---|---|
+| `playlist_userid` | IPTV 业务账号（UserID） |
+| `playlist_password` | 业务密码（用于 3DES 生成 Authenticator） |
+| `playlist_stbid`（或 `playlist_sn`） | 机顶盒 STBID / 序列号 |
+| `playlist_mac` | 机顶盒 MAC（冒号分隔 12 位十六进制） |
+| `playlist_auth_host` | 认证服务器，默认 `itv.jsinfo.net:8298`（未设置时由 uci-defaults 自动写入） |
+| `playlist_itv_iface` | 可选，手动指定 ITV 接口；默认按 `network.zte_iptv_wan.device` → `br-iptv` → `pon.<vlan_id>` 探测有 IPv4 地址的接口 |
+| `playlist_enabled` | 1 = 启用拉取守护 |
+| `playlist_interval` | 频道表/M3U 刷新间隔秒，默认 3600（1 小时，0 = 仅手动，最小 60）；只做 Portal 认证+频道表，约 2 秒，EPG 另由 `playlist_epg_interval` 控制 |
+| `playlist_epg_enabled` | 1 = 同时生成节目单（默认 1） |
+| `playlist_extra_enabled` | 1 = 把 `extra-channels.txt` 的补充频道追加进 M3U（默认 1；0 = 只用 Portal 频道表） |
+| `playlist_order_enabled` | 1 = 按 `channel-order.txt` 排序、按表内分组写 `group-title` 并重新连续编号（默认 1；0 = Portal 原顺序/原频道号/统一 `IPTV` 组） |
+| `playlist_catchup_enabled` | 1 = 给 M3U 的频道写 `catchup-source` 回看地址（默认 1；0 = 不写） |
+| `playlist_catchup_days` | `catchup-days` 天数（默认 3，1..30） |
+| `playlist_catchup_base` | 可选，回看地址前缀，默认 `http://180.96.165.41:6060/00000002/` |
+| `playlist_epg_days` | 节目单天数 1..9（默认 3）；另固定多抓 1 天明天，XMLTV 共 `days+1` 天 |
+| `playlist_epg_interval` | 节目单刷新间隔秒（默认 21600 = 6 小时） |
+
+前提：已有可用的 ITV IPoE 会话（`zte_iptv_wan` 在 `br-iptv`/`pon.<vlan>` 上拿到 `10.x` 内网地址）。手动验证：
+
+```sh
+/usr/libexec/zte-iptv-playlist refresh
+/usr/libexec/zte-iptv-playlist status
+head -3 /var/run/zte-iptv-msd/playlist.m3u
+```
+
+`playlist.status.json` 里有 `channel_count`、`epg_count`、`epg_program_count`、`last_error`、`last_epg_error` 等字段，LuCI 页直接显示。本包与提供相同文件路径的其它 IPTV EPG 扩展包不能同时安装。
+
+**中兴机顶盒在 `ipoe_route` 下拿不到地址（只发 DISCOVER、不回 REQUEST）**：实测盐城中兴机顶盒会丢弃**不带 DHCP option 125** 的 OFFER。对比运营商回包可知其 `option 125` 固定为 `28:35:10:53:48:43:54:43:49:50:54:56:44:48:43:50:41:41:41:28:35:09:30:30:39:30:30:39:30:30:39`（`SHCTCIPTVDHCPAAA` + `009009009`）；dnsmasq 需给机顶盒的静态 host 条目强制下发该选项（`networkid` 必填，否则 OpenWrt 的 dnsmasq 初始化脚本不会生成 `dhcp-option-force`）：
+
+```sh
+uci set dhcp.@host[N].broadcast='1'
+uci set dhcp.@host[N].networkid='zte_iptv_lan'
+uci set dhcp.@host[N].force='1'
+uci set dhcp.@host[N].dhcp_option='125,28:35:10:53:48:43:54:43:49:50:54:56:44:48:43:50:41:41:41:28:35:09:30:30:39:30:30:39:30:30:39'
+uci commit dhcp && /etc/init.d/dnsmasq restart
+```
+
+改完无需重启机顶盒，翻转一下 `lan2` 链路（`ip link set lan2 down; sleep 2; ip link set lan2 up`）它就会重新 DISCOVER → REQUEST → ACK 拿到 `192.168.88.x`。
 
 ## 补丁做了什么
 
